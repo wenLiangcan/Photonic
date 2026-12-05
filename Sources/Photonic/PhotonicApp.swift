@@ -22,7 +22,8 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
     private var horizontalScrollDidNavigate = false
     private var horizontalScrollResetTask: Task<Void, Never>?
     private var lastPhaseLessHorizontalNavigationTime = -Double.infinity
-    private weak var horizontalScrollWindow: NSWindow?
+    private var horizontalSwipeTracker = HorizontalSwipeTracker()
+    private weak var horizontalScrollWindow: ViewerOverlayWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -289,7 +290,7 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
                     return nil
                 }
 
-                if self.handleHorizontalImageNavigation(event) { return nil }
+                if self.handleHorizontalImageNavigation(event, in: window) { return nil }
 
                 let rawDelta = Double(event.scrollingDeltaY)
                 guard abs(rawDelta) > 0.001 else { return event }
@@ -476,9 +477,40 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 
-    private func handleHorizontalImageNavigation(_ event: NSEvent) -> Bool {
+    private func handleHorizontalImageNavigation(_ event: NSEvent, in window: ViewerOverlayWindow) -> Bool {
+        let viewer = window.viewer
         let rawX = Double(event.scrollingDeltaX)
         let rawY = Double(event.scrollingDeltaY)
+
+        // Interactive 1:1 trackpad horizontal swipe in single-photo mode.
+        if !viewer.isComparing,
+           event.hasPreciseScrollingDeltas,
+           (!event.phase.isEmpty || !event.momentumPhase.isEmpty) {
+            let width = Double(window.contentView?.bounds.width ?? window.frame.width)
+            let update = horizontalSwipeTracker.process(
+                deltaX: rawX,
+                deltaY: rawY,
+                isDirectionInverted: event.isDirectionInvertedFromDevice,
+                phase: swipePhase(from: event.phase),
+                momentumPhase: swipePhase(from: event.momentumPhase),
+                timestamp: event.timestamp,
+                viewportWidth: width,
+                canNavigate: viewer.items.count > 1
+            )
+            switch update {
+            case .passThrough:
+                return false
+            case .dragging(let offset):
+                viewer.swipeController.updateDrag(offsetPoints: offset, viewportWidth: width)
+                return true
+            case .ended(let outcome):
+                viewer.commitSwipe(outcome)
+                return true
+            case .consumedMomentum:
+                return true
+            }
+        }
+
         let isHorizontal = abs(rawX) > max(abs(rawY) * 1.15, 0.01)
 
         if event.phase.contains(.began) {
@@ -512,7 +544,7 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
             let threshold = event.hasPreciseScrollingDeltas ? 1.0 : 0.01
             let cooldownHasElapsed = event.timestamp - lastPhaseLessHorizontalNavigationTime >= 0.45
             if abs(horizontalScrollAccumulator) >= threshold, cooldownHasElapsed {
-                navigateFromHorizontalScroll(horizontalScrollAccumulator)
+                navigateFromHorizontalScroll(horizontalScrollAccumulator, in: viewer)
                 horizontalScrollAccumulator = 0
                 lastPhaseLessHorizontalNavigationTime = event.timestamp
             }
@@ -524,17 +556,26 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
         if event.hasPreciseScrollingDeltas {
             horizontalScrollAccumulator += directionAdjustedX
             if !horizontalScrollDidNavigate, abs(horizontalScrollAccumulator) >= 48 {
-                navigateFromHorizontalScroll(horizontalScrollAccumulator)
+                navigateFromHorizontalScroll(horizontalScrollAccumulator, in: viewer)
                 horizontalScrollDidNavigate = true
             }
         } else if abs(directionAdjustedX) > 0.01 {
-            navigateFromHorizontalScroll(directionAdjustedX)
+            navigateFromHorizontalScroll(directionAdjustedX, in: viewer)
         }
 
         if event.phase.contains(.ended) || event.phase.contains(.cancelled) {
             resetHorizontalScrollState()
         }
         return true
+    }
+
+    private func swipePhase(from phase: NSEvent.Phase) -> HorizontalSwipeTracker.Phase {
+        if phase.contains(.cancelled) { return .cancelled }
+        if phase.contains(.ended) { return .ended }
+        if phase.contains(.began) { return .began }
+        if phase.contains(.mayBegin) { return .mayBegin }
+        if phase.contains(.changed) || phase.contains(.stationary) { return .changed }
+        return .none
     }
 
     private func scheduleHorizontalScrollReset(after delay: Duration = .milliseconds(180)) {
@@ -551,9 +592,13 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
         horizontalScrollResetTask = nil
         horizontalScrollAccumulator = 0
         horizontalScrollDidNavigate = false
+        if horizontalSwipeTracker.isTrackingHorizontal {
+            horizontalScrollWindow?.viewer.commitSwipe(.cancel(velocityPagesPerSecond: 0))
+        }
+        horizontalSwipeTracker.reset()
     }
 
-    private func navigateFromHorizontalScroll(_ delta: Double) {
+    private func navigateFromHorizontalScroll(_ delta: Double, in viewer: ViewerStore) {
         if delta > 0 {
             viewer.next()
         } else {

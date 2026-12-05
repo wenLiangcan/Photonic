@@ -421,10 +421,12 @@ struct PhotoViewer: View {
                 }
                 // Both images share the continuous media plane.
             } else {
-                ImageCanvas(
+                SinglePhotoCarousel(
                     item: item,
+                    transition: viewer.pagingTransition,
                     rotationDegrees: Double(viewer.rotationQuarterTurns * 90),
                     zoomCommand: viewer.zoomCommand,
+                    swipeController: viewer.swipeController,
                     onSingleClick: { isInspectorVisible.toggle() }
                 )
             }
@@ -438,6 +440,7 @@ struct PhotoViewer: View {
     ) -> some View {
         ImageCanvas(
             item: item,
+            image: ImageCache.shared.image(for: item.url),
             rotationDegrees: rotationDegrees,
             zoomCommand: viewer.zoomCommand,
             onSingleClick: {
@@ -835,8 +838,11 @@ private struct WaterfallSizeControl: View {
     }
 }
 
-private struct ImageCanvas: View {
+struct ImageCanvas: View {
     let item: ViewerItem
+    let image: NSImage?
+    var nativePixelSize: CGSize? = nil
+    var isOpaque: Bool = false
     let rotationDegrees: Double
     let zoomCommand: ZoomCommand?
     var onSingleClick: () -> Void = {}
@@ -853,24 +859,48 @@ private struct ImageCanvas: View {
         GeometryReader { proxy in
             ZStack {
                 Color.clear.contentShape(Rectangle())
-                if let image = ImageCache.shared.image(for: item.url) {
+                if let image {
                     let displaySize = baseImageSize(for: image, in: proxy.size)
-                    Image(nsImage: image)
-                        .resizable()
-                        .frame(width: displaySize.width, height: displaySize.height)
-                        .rotationEffect(.degrees(rotationDegrees))
-                        .scaleEffect(zoom)
-                        .offset(offset)
-                        .shadow(color: .black.opacity(0.52), radius: 24, y: 10)
-                        .animation(.smooth(duration: 0.28), value: rotationDegrees)
-                        // A quarter-turn can make the image's unrotated frame taller
-                        // than the viewport. Keep that frame from expanding the ZStack
-                        // so rotation always uses the actual canvas center.
-                        .frame(
-                            width: proxy.size.width,
-                            height: proxy.size.height,
-                            alignment: .center
-                        )
+                    ZStack {
+                        if isOpaque {
+                            // Fast rectangular drop shadow path for opaque photos,
+                            // avoiding per-frame alpha-channel Gaussian blurs during slides.
+                            Rectangle()
+                                .fill(.black)
+                                .frame(
+                                    width: max(0, displaySize.width - 1),
+                                    height: max(0, displaySize.height - 1)
+                                )
+                                .rotationEffect(.degrees(rotationDegrees))
+                                .scaleEffect(zoom)
+                                .offset(offset)
+                                .shadow(color: .black.opacity(0.52), radius: 24, y: 10)
+                                .animation(.smooth(duration: 0.28), value: rotationDegrees)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+
+                        Image(nsImage: image)
+                            .resizable()
+                            .frame(width: displaySize.width, height: displaySize.height)
+                            .rotationEffect(.degrees(rotationDegrees))
+                            .scaleEffect(zoom)
+                            .offset(offset)
+                            .shadow(
+                                color: isOpaque ? .clear : .black.opacity(0.52),
+                                radius: isOpaque ? 0 : 24,
+                                y: isOpaque ? 0 : 10
+                            )
+                            .animation(.smooth(duration: 0.28), value: rotationDegrees)
+                    }
+                    // A quarter-turn can make the image's unrotated frame taller
+                    // than the viewport. Keep that frame from expanding the ZStack
+                    // so rotation always uses the actual canvas center.
+                    .frame(
+                        width: proxy.size.width,
+                        height: proxy.size.height,
+                        alignment: .center
+                    )
                 } else {
                     ContentUnavailableView("Unable to display image", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.secondary)
@@ -1038,7 +1068,7 @@ private struct ImageCanvas: View {
     }
 
     private func panLimits(at zoom: Double, in canvasSize: CGSize) -> CGSize {
-        guard let image = ImageCache.shared.image(for: item.url),
+        guard let image,
               canvasSize.width > 0, canvasSize.height > 0 else { return .zero }
 
         var displaySize = baseImageSize(for: image, in: canvasSize)
@@ -1053,7 +1083,7 @@ private struct ImageCanvas: View {
     }
 
     private func isPointOverImage(_ location: CGPoint, in canvasSize: CGSize) -> Bool {
-        guard let image = ImageCache.shared.image(for: item.url) else { return false }
+        guard let image else { return false }
         var displaySize = baseImageSize(for: image, in: canvasSize)
         if isQuarterTurnRotation {
             displaySize = CGSize(width: displaySize.height, height: displaySize.width)
@@ -1095,6 +1125,7 @@ private struct ImageCanvas: View {
     }
 
     private func imagePixelSize(_ image: NSImage) -> CGSize {
+        if let nativePixelSize { return nativePixelSize }
         guard let representation = image.representations.max(by: {
             $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh
         }), representation.pixelsWide > 0, representation.pixelsHigh > 0 else {
@@ -1134,7 +1165,7 @@ private struct ImageCanvas: View {
     /// Zoom relative to the image's native pixels, so 100% means one image
     /// pixel per screen pixel (matching the 1:1 opening size of small images).
     private func zoomPercentage(in canvasSize: CGSize) -> Int? {
-        guard let image = ImageCache.shared.image(for: item.url), displayScale > 0 else { return nil }
+        guard let image, displayScale > 0 else { return nil }
         let pixelWidth = imagePixelSize(image).width
         guard pixelWidth > 0 else { return nil }
         let baseWidth = baseImageSize(for: image, in: canvasSize).width

@@ -32,6 +32,51 @@ enum ComparisonSide: String, Sendable {
     case secondary = "B"
 }
 
+enum PagingDirection: Equatable, Sendable {
+    case forward, backward
+}
+
+struct PagingTransition: Equatable, Sendable {
+    let id = UUID()
+    let direction: PagingDirection
+    let releaseVelocityPagesPerSecond: Double?
+}
+
+@MainActor
+final class SinglePhotoSwipeController: ObservableObject {
+    struct CancelEvent: Equatable, Sendable {
+        let id = UUID()
+        let velocityPagesPerSecond: Double
+    }
+
+    @Published private(set) var dragPages: CGFloat = 0
+    @Published private(set) var isDragging = false
+    @Published private(set) var cancelEvent: CancelEvent?
+
+    func updateDrag(offsetPoints: Double, viewportWidth: Double) {
+        let stride = max(viewportWidth, 1) + Double(SinglePhotoCarouselState.pageSpacing)
+        isDragging = true
+        dragPages = CGFloat(-offsetPoints / stride)
+    }
+
+    func endDragForCommit() {
+        isDragging = false
+        dragPages = 0
+    }
+
+    func endDragWithCancel(velocityPagesPerSecond: Double) {
+        isDragging = false
+        dragPages = 0
+        cancelEvent = CancelEvent(velocityPagesPerSecond: velocityPagesPerSecond)
+    }
+
+    func clearImmediately() {
+        isDragging = false
+        dragPages = 0
+        cancelEvent = nil
+    }
+}
+
 enum ViewerMode: String, Sendable {
     case single
     case waterfall
@@ -91,7 +136,10 @@ struct ZoomCommand: Equatable, Sendable {
 @MainActor
 final class ViewerStore: ObservableObject {
     weak var window: NSWindow?
+    let swipeController = SinglePhotoSwipeController()
     @Published private(set) var items: [ViewerItem] = []
+    private(set) var pagingTransition: PagingTransition?
+    var pagingDirection: PagingDirection? { pagingTransition?.direction }
     @Published var currentIndex = 0
     @Published var comparisonItem: ViewerItem?
     @Published var isComparing = false
@@ -205,6 +253,8 @@ final class ViewerStore: ObservableObject {
         } else {
             items = makeItems(from: siblingImages(around: selected))
         }
+        pagingTransition = nil
+        swipeController.clearImmediately()
         currentIndex = items.firstIndex { $0.url == selected } ?? 0
         comparisonItem = nil
         isComparing = false
@@ -223,6 +273,8 @@ final class ViewerStore: ObservableObject {
     func closeImage() {
         stopSlideshow()
         items = []
+        pagingTransition = nil
+        swipeController.clearImmediately()
         currentIndex = 0
         comparisonItem = nil
         isComparing = false
@@ -234,22 +286,50 @@ final class ViewerStore: ObservableObject {
     }
 
     func next() {
-        guard !items.isEmpty else { return }
-        let wrapsToFirst = viewMode == .single && items.count > 1 && currentIndex == items.count - 1
-        currentIndex = (currentIndex + 1) % items.count
-        navigationLoopFeedback = wrapsToFirst
-            ? NavigationLoopFeedback(destination: .first)
-            : nil
-        resetViewState()
+        swipeController.endDragForCommit()
+        step(direction: .forward, releaseVelocityPagesPerSecond: nil)
     }
 
     func previous() {
+        swipeController.endDragForCommit()
+        step(direction: .backward, releaseVelocityPagesPerSecond: nil)
+    }
+
+    func commitSwipe(_ outcome: HorizontalSwipeOutcome) {
+        switch outcome {
+        case .next(let velocity):
+            swipeController.endDragForCommit()
+            step(direction: .forward, releaseVelocityPagesPerSecond: velocity)
+        case .previous(let velocity):
+            swipeController.endDragForCommit()
+            step(direction: .backward, releaseVelocityPagesPerSecond: velocity)
+        case .cancel(let velocity):
+            swipeController.endDragWithCancel(velocityPagesPerSecond: velocity)
+        }
+    }
+
+    private func step(direction: PagingDirection, releaseVelocityPagesPerSecond: Double?) {
         guard !items.isEmpty else { return }
-        let wrapsToLast = viewMode == .single && items.count > 1 && currentIndex == 0
-        currentIndex = (currentIndex - 1 + items.count) % items.count
-        navigationLoopFeedback = wrapsToLast
-            ? NavigationLoopFeedback(destination: .last)
-            : nil
+        if items.count == 1 {
+            pagingTransition = nil
+            resetViewState()
+            return
+        }
+        let wrapsToFirst = direction == .forward && viewMode == .single && currentIndex == items.count - 1
+        let wrapsToLast = direction == .backward && viewMode == .single && currentIndex == 0
+        pagingTransition = PagingTransition(
+            direction: direction,
+            releaseVelocityPagesPerSecond: releaseVelocityPagesPerSecond
+        )
+        let delta = direction == .forward ? 1 : -1
+        currentIndex = (currentIndex + delta + items.count) % items.count
+        if wrapsToFirst {
+            navigationLoopFeedback = NavigationLoopFeedback(destination: .first)
+        } else if wrapsToLast {
+            navigationLoopFeedback = NavigationLoopFeedback(destination: .last)
+        } else {
+            navigationLoopFeedback = nil
+        }
         resetViewState()
     }
 
@@ -279,6 +359,8 @@ final class ViewerStore: ObservableObject {
 
     func setViewMode(_ mode: ViewerMode) {
         guard viewMode != mode else { return }
+        pagingTransition = nil
+        swipeController.clearImmediately()
         viewMode = mode
         navigationLoopFeedback = nil
         slideshowFeedback = nil
@@ -296,6 +378,8 @@ final class ViewerStore: ObservableObject {
 
     func showInSingleView(_ item: ViewerItem) {
         guard let index = items.firstIndex(of: item) else { return }
+        pagingTransition = nil
+        swipeController.clearImmediately()
         currentIndex = index
         viewMode = .single
         resetViewState()
@@ -303,6 +387,7 @@ final class ViewerStore: ObservableObject {
 
     func selectInWaterfall(_ item: ViewerItem) {
         guard viewMode == .waterfall, let index = items.firstIndex(of: item) else { return }
+        pagingTransition = nil
         currentIndex = index
     }
 
@@ -354,6 +439,8 @@ final class ViewerStore: ObservableObject {
     }
 
     func toggleComparison() {
+        pagingTransition = nil
+        swipeController.clearImmediately()
         if viewMode == .waterfall {
             setViewMode(.single)
         }
@@ -389,6 +476,8 @@ final class ViewerStore: ObservableObject {
     private func replacePrimaryComparisonItem(with selected: URL) {
         let availableItems = makeItems(from: siblingImages(around: selected))
         items = availableItems
+        pagingTransition = nil
+        swipeController.clearImmediately()
         currentIndex = availableItems.firstIndex { $0.url == selected } ?? 0
         resetViewState()
     }
