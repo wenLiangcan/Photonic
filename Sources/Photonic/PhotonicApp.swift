@@ -70,6 +70,17 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
         horizontalScrollResetTask?.cancel()
     }
 
+    @objc private func showSettings() {
+        guard let window = viewerWindow, window.attachedSheet == nil else { return }
+        let settings = CacheSettingsView(cache: .shared) { [weak window] in
+            if let window, let sheet = window.attachedSheet { window.endSheet(sheet) }
+        }
+        let panel = NSPanel(contentViewController: NSHostingController(rootView: settings))
+        panel.title = "Photonic Settings"
+        panel.styleMask = [.titled]
+        window.beginSheet(panel)
+    }
+
     @objc private func openImage() {
         viewer.presentOpenPanel()
     }
@@ -163,6 +174,8 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(applicationItem)
         let applicationMenu = NSMenu()
         applicationMenu.addItem(withTitle: "About Photonic", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        applicationMenu.addItem(.separator())
+        applicationMenu.addItem(menuItem("Settings…", action: #selector(showSettings), key: ","))
         applicationMenu.addItem(.separator())
         applicationMenu.addItem(withTitle: "Quit Photonic", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         applicationItem.submenu = applicationMenu

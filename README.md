@@ -59,6 +59,10 @@ open ".build/Photonic.app"
 
 Supported formats include JPEG, PNG, HEIC/HEIF/HIF, GIF, TIFF, BMP, and WebP when supported by the installed macOS version.
 
+### Network photo cache
+
+Waterfall saves thumbnails and layout data from network volumes in `~/Library/Caches/Photonic/WaterfallThumbnails`. Open **Photonic → Settings…** (⌘,) to view disk usage, change the 256 MiB default, or choose **Clear Cache**. Set the limit to 0 to clear and disable disk caching. Choosing a smaller limit than the current usage clears existing entries.
+
 ## Regression tests
 
 Run the automated interaction suite with Xcode's Swift toolchain:
@@ -92,9 +96,9 @@ PHOTONIC_TEST_IMAGES=/path/to/Photonic-Test-Images bash scripts/test.sh
 ```
 
 The fixture test is skipped when this variable is absent; synthetic waterfall
-layout tests still run in CI. Waterfall uses fixed scroll-anchor frames and only
-instantiates thumbnails near the viewport, avoiding lazy-column height estimates
-when jumping to a late image and scrolling back to the beginning.
+layout tests still run in CI. The waterfall calculates photo frames up front and
+reuses native buttons near the viewport. Jumping between the first and last
+photos preserves the full scroll extent.
 
 ## Release
 

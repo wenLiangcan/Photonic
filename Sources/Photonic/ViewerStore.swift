@@ -4,9 +4,27 @@ import UniformTypeIdentifiers
 
 struct ViewerItem: Identifiable, Hashable, Sendable {
     let url: URL
-
-    var id: String { url.standardizedFileURL.path }
+    let id: String
+    let isNetworkFile: Bool
+    let thumbnailVersion: String?
     var fileName: String { url.lastPathComponent }
+    var thumbnailKey: String { thumbnailVersion ?? id }
+    var isNetworkJPEG: Bool {
+        isNetworkFile && ["jpg", "jpeg"].contains(url.pathExtension.lowercased())
+    }
+
+    init(url: URL, networkVolume: String? = nil) {
+        self.url = url
+        id = url.standardizedFileURL.path
+        isNetworkFile = networkVolume != nil
+        if let networkVolume,
+           let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+           let size = values.fileSize, let date = values.contentModificationDate {
+            thumbnailVersion = "\(networkVolume)\u{0}\(id)\u{0}\(size)\u{0}\(date.timeIntervalSinceReferenceDate.bitPattern)"
+        } else {
+            thumbnailVersion = nil
+        }
+    }
 }
 
 enum ComparisonSide: String, Sendable {
@@ -167,19 +185,25 @@ final class ViewerStore: ObservableObject {
     func open(urls: [URL]) {
         dismissOpenPanel()
         let inputs = urls.map(\.standardizedFileURL)
-        let selectedFile = inputs.first { !isDirectory($0) && isSupportedImage($0) }
-        let containsFolder = inputs.contains(where: isDirectory)
-        let expanded = inputs.flatMap { url -> [URL] in
-            if isDirectory(url) { return images(in: url) }
-            return isSupportedImage(url) ? [url] : []
+        var selectedFile: URL?
+        var containsFolder = false
+        var expanded: [URL] = []
+        for url in inputs {
+            if isDirectory(url) {
+                containsFolder = true
+                expanded.append(contentsOf: images(in: url))
+            } else if isSupportedImage(url) {
+                selectedFile = selectedFile ?? url
+                expanded.append(url)
+            }
         }
         let valid = uniqueSorted(expanded)
         guard let selected = selectedFile ?? valid.first else { return }
 
         if containsFolder || valid.count > 1 {
-            items = uniqueSorted(valid).map(ViewerItem.init)
+            items = makeItems(from: valid)
         } else {
-            items = siblingImages(around: selected).map(ViewerItem.init)
+            items = makeItems(from: siblingImages(around: selected))
         }
         currentIndex = items.firstIndex { $0.url == selected } ?? 0
         comparisonItem = nil
@@ -363,7 +387,7 @@ final class ViewerStore: ObservableObject {
     }
 
     private func replacePrimaryComparisonItem(with selected: URL) {
-        let availableItems = siblingImages(around: selected).map(ViewerItem.init)
+        let availableItems = makeItems(from: siblingImages(around: selected))
         items = availableItems
         currentIndex = availableItems.firstIndex { $0.url == selected } ?? 0
         resetViewState()
@@ -385,17 +409,29 @@ final class ViewerStore: ObservableObject {
     private func siblingImages(around selected: URL) -> [URL] {
         let directory = selected.deletingLastPathComponent()
         let siblings = images(in: directory)
-        return siblings.isEmpty ? [selected] : siblings
+        return siblings.isEmpty ? [selected] : uniqueSorted(siblings)
+    }
+
+    private func makeItems(from urls: [URL]) -> [ViewerItem] {
+        let directories = Set(urls.map { $0.deletingLastPathComponent() })
+        var networkVolumes: [URL: String] = [:]
+        for directory in directories {
+            let volume = try? directory.resourceValues(forKeys: [.volumeIsLocalKey, .volumeURLForRemountingKey])
+            if volume?.volumeIsLocal == false {
+                networkVolumes[directory] = volume?.volumeURLForRemounting?.absoluteString ?? directory.path
+            }
+        }
+        return urls.map { ViewerItem(url: $0, networkVolume: networkVolumes[$0.deletingLastPathComponent()]) }
     }
 
     private func images(in directory: URL) -> [URL] {
         guard let contents = try? FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: nil,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else { return [] }
 
-        return uniqueSorted(contents.filter(isSupportedImage))
+        return contents.filter(isSupportedImage)
     }
 
     private func isSupportedImage(_ url: URL) -> Bool {
