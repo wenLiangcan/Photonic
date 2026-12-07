@@ -438,9 +438,12 @@ struct PhotoViewer: View {
         side: ComparisonSide,
         rotationDegrees: Double
     ) -> some View {
-        ImageCanvas(
+        let comparisonPhoto = ImageCache.shared.image(for: item.url).map {
+            DecodedPhoto.nsImage($0, bitmapBytes: 0)
+        }
+        return ImageCanvas(
             item: item,
-            image: ImageCache.shared.image(for: item.url),
+            photo: comparisonPhoto,
             rotationDegrees: rotationDegrees,
             zoomCommand: viewer.zoomCommand,
             onSingleClick: {
@@ -840,12 +843,13 @@ private struct WaterfallSizeControl: View {
 
 struct ImageCanvas: View {
     let item: ViewerItem
-    let image: NSImage?
+    let photo: DecodedPhoto?
     var nativePixelSize: CGSize? = nil
     var isOpaque: Bool = false
     let rotationDegrees: Double
     let zoomCommand: ZoomCommand?
     var onSingleClick: () -> Void = {}
+    var onRequiredPixelSizeChange: (Int) -> Void = { _ in }
 
     @Environment(\.displayScale) private var displayScale
     @State private var zoom = 1.0
@@ -857,10 +861,15 @@ struct ImageCanvas: View {
 
     var body: some View {
         GeometryReader { proxy in
+            let displaySize = photo.map { baseImageSize(for: $0, in: proxy.size) } ?? .zero
+            let targetPixels = ImageCache.targetPixelSize(
+                renderedPointSize: displaySize,
+                displayScale: displayScale,
+                zoom: zoom
+            )
             ZStack {
                 Color.clear.contentShape(Rectangle())
-                if let image {
-                    let displaySize = baseImageSize(for: image, in: proxy.size)
+                if let photo {
                     ZStack {
                         if isOpaque {
                             // Fast rectangular drop shadow path for opaque photos,
@@ -880,7 +889,7 @@ struct ImageCanvas: View {
                                 .accessibilityHidden(true)
                         }
 
-                        Image(nsImage: image)
+                        photoView(for: photo)
                             .resizable()
                             .frame(width: displaySize.width, height: displaySize.height)
                             .rotationEffect(.degrees(rotationDegrees))
@@ -964,6 +973,9 @@ struct ImageCanvas: View {
                     showZoomIndicator()
                 }
             }
+            .onChange(of: targetPixels, initial: true) { _, next in
+                onRequiredPixelSizeChange(next)
+            }
             .task(id: zoomIndicatorToken) {
                 guard isZoomIndicatorVisible else { return }
                 try? await Task.sleep(for: .seconds(1.1))
@@ -976,6 +988,15 @@ struct ImageCanvas: View {
             }
         }
         .clipped()
+    }
+
+    private func photoView(for photo: DecodedPhoto) -> Image {
+        switch photo {
+        case .cgImage(let cgImage, _):
+            Image(decorative: cgImage, scale: 1, orientation: .up)
+        case .nsImage(let nsImage, _):
+            Image(nsImage: nsImage)
+        }
     }
 
     private var magnifyGesture: some Gesture {
@@ -1068,10 +1089,10 @@ struct ImageCanvas: View {
     }
 
     private func panLimits(at zoom: Double, in canvasSize: CGSize) -> CGSize {
-        guard let image,
+        guard let photo,
               canvasSize.width > 0, canvasSize.height > 0 else { return .zero }
 
-        var displaySize = baseImageSize(for: image, in: canvasSize)
+        var displaySize = baseImageSize(for: photo, in: canvasSize)
         if isQuarterTurnRotation {
             displaySize = CGSize(width: displaySize.height, height: displaySize.width)
         }
@@ -1083,8 +1104,8 @@ struct ImageCanvas: View {
     }
 
     private func isPointOverImage(_ location: CGPoint, in canvasSize: CGSize) -> Bool {
-        guard let image else { return false }
-        var displaySize = baseImageSize(for: image, in: canvasSize)
+        guard let photo else { return false }
+        var displaySize = baseImageSize(for: photo, in: canvasSize)
         if isQuarterTurnRotation {
             displaySize = CGSize(width: displaySize.height, height: displaySize.width)
         }
@@ -1102,8 +1123,8 @@ struct ImageCanvas: View {
         ).contains(location)
     }
 
-    private func baseImageSize(for image: NSImage, in canvasSize: CGSize) -> CGSize {
-        let pixelSize = imagePixelSize(image)
+    private func baseImageSize(for photo: DecodedPhoto, in canvasSize: CGSize) -> CGSize {
+        let pixelSize = imagePixelSize(photo)
         guard pixelSize.width > 0, pixelSize.height > 0, displayScale > 0 else { return .zero }
 
         let nativeSize = CGSize(
@@ -1124,14 +1145,9 @@ struct ImageCanvas: View {
         )
     }
 
-    private func imagePixelSize(_ image: NSImage) -> CGSize {
+    private func imagePixelSize(_ photo: DecodedPhoto) -> CGSize {
         if let nativePixelSize { return nativePixelSize }
-        guard let representation = image.representations.max(by: {
-            $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh
-        }), representation.pixelsWide > 0, representation.pixelsHigh > 0 else {
-            return image.size
-        }
-        return CGSize(width: representation.pixelsWide, height: representation.pixelsHigh)
+        return photo.pixelSize
     }
 
     private var isQuarterTurnRotation: Bool {
@@ -1165,10 +1181,10 @@ struct ImageCanvas: View {
     /// Zoom relative to the image's native pixels, so 100% means one image
     /// pixel per screen pixel (matching the 1:1 opening size of small images).
     private func zoomPercentage(in canvasSize: CGSize) -> Int? {
-        guard let image, displayScale > 0 else { return nil }
-        let pixelWidth = imagePixelSize(image).width
+        guard let photo, displayScale > 0 else { return nil }
+        let pixelWidth = imagePixelSize(photo).width
         guard pixelWidth > 0 else { return nil }
-        let baseWidth = baseImageSize(for: image, in: canvasSize).width
+        let baseWidth = baseImageSize(for: photo, in: canvasSize).width
         let scale = baseWidth / (pixelWidth / displayScale) * zoom
         return Int((scale * 100).rounded())
     }

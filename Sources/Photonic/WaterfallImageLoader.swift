@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import os
 
 actor WaterfallImageLoader {
     static let shared = WaterfallImageLoader()
@@ -15,6 +16,13 @@ actor WaterfallImageLoader {
 
     init(diskCache: NetworkThumbnailDiskCache? = nil) {
         suppliedDiskCache = diskCache
+    }
+
+    func clearMemory() async {
+        thumbnailCache.clear()
+        for reader in headerReaders {
+            await reader.clearSources()
+        }
     }
 
     func aspectRatios(for items: [ViewerItem]) async -> [String: CGFloat] {
@@ -105,21 +113,47 @@ actor WaterfallImageLoader {
     }
 }
 
-// NSCache supports concurrent lookups and insertions. Its CGImage values are immutable.
+// Strict byte-budgeted LRU cache guarded by a lock; CGImage values are immutable.
 private final class ThumbnailCache: @unchecked Sendable {
-    private let cache = NSCache<NSString, CGImage>()
+    private let lock = OSAllocatedUnfairLock()
+    private let storage = MemoryBudgetCache<String, CGImage>(maxBytes: 64 * 1024 * 1024, maxCount: 120)
+    private let memoryPressureSource: DispatchSourceMemoryPressure
 
     init() {
-        cache.countLimit = 240
-        cache.totalCostLimit = 160 * 1024 * 1024
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        self.memoryPressureSource = source
+        source.setEventHandler { [weak self, weak source] in
+            guard let self, let source else { return }
+            let isCritical = source.data.contains(.critical)
+            self.lock.withLock {
+                if isCritical {
+                    self.storage.removeAll()
+                } else {
+                    self.storage.trim(toBytes: self.storage.maxBytes / 2)
+                }
+            }
+        }
+        source.resume()
+    }
+
+    deinit {
+        memoryPressureSource.cancel()
     }
 
     func image(for key: String) -> CGImage? {
-        cache.object(forKey: key as NSString)
+        lock.withLock { storage.value(forKey: key) }
     }
 
     func insert(_ image: CGImage, for key: String) {
-        cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
+        let cost = max(1, image.bytesPerRow * image.height)
+        lock.withLock { storage.insert(image, forKey: key, cost: cost) }
+    }
+
+    func clear() {
+        lock.withLock { storage.removeAll() }
     }
 }
 
@@ -139,18 +173,20 @@ private actor ThumbnailDecoder {
     }
 
     private static func makeThumbnail(from url: URL, maxPixelSize: Int) -> CGImage? {
-        guard !Task.isCancelled,
-              let source = CGImageSourceCreateWithURL(url as CFURL, [
-                kCGImageSourceShouldCache: false
-              ] as CFDictionary) else { return nil }
+        autoreleasepool {
+            guard !Task.isCancelled,
+                  let source = CGImageSourceCreateWithURL(url as CFURL, [
+                    kCGImageSourceShouldCache: false
+                  ] as CFDictionary) else { return nil }
 
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        guard !Task.isCancelled else { return nil }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard !Task.isCancelled else { return nil }
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
     }
 }

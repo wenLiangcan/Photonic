@@ -60,6 +60,8 @@ struct CacheSettingsView: View {
                 Button("Clear Cache") {
                     isClearing = true
                     Task {
+                        ImageCache.shared.clear()
+                        await WaterfallImageLoader.shared.clearMemory()
                         await Task.detached(priority: .userInitiated) { [cache] in cache.clear() }.value
                         usage = cache.diskUsage
                         didClear = true

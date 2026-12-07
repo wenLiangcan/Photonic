@@ -138,6 +138,9 @@ final class ViewerStore: ObservableObject {
     weak var window: NSWindow?
     let swipeController = SinglePhotoSwipeController()
     @Published private(set) var items: [ViewerItem] = []
+    private(set) var pagingEpoch = 0
+    private(set) var pagingStep = 0
+    private(set) var pagingAnchorIndex = 0
     private(set) var pagingTransition: PagingTransition?
     var pagingDirection: PagingDirection? { pagingTransition?.direction }
     @Published var currentIndex = 0
@@ -253,9 +256,8 @@ final class ViewerStore: ObservableObject {
         } else {
             items = makeItems(from: siblingImages(around: selected))
         }
-        pagingTransition = nil
-        swipeController.clearImmediately()
         currentIndex = items.firstIndex { $0.url == selected } ?? 0
+        resetPagingCoordinate()
         comparisonItem = nil
         isComparing = false
         isComparisonSwapped = false
@@ -273,9 +275,8 @@ final class ViewerStore: ObservableObject {
     func closeImage() {
         stopSlideshow()
         items = []
-        pagingTransition = nil
-        swipeController.clearImmediately()
         currentIndex = 0
+        resetPagingCoordinate()
         comparisonItem = nil
         isComparing = false
         isComparisonSwapped = false
@@ -283,6 +284,9 @@ final class ViewerStore: ObservableObject {
         isShortcutReferenceVisible = false
         navigationLoopFeedback = nil
         slideshowFeedback = nil
+        if window != nil {
+            ImageCache.shared.trimFullResolution()
+        }
     }
 
     func next() {
@@ -317,12 +321,13 @@ final class ViewerStore: ObservableObject {
         }
         let wrapsToFirst = direction == .forward && viewMode == .single && currentIndex == items.count - 1
         let wrapsToLast = direction == .backward && viewMode == .single && currentIndex == 0
+        let delta = direction == .forward ? 1 : -1
+        pagingStep += delta
         pagingTransition = PagingTransition(
             direction: direction,
             releaseVelocityPagesPerSecond: releaseVelocityPagesPerSecond
         )
-        let delta = direction == .forward ? 1 : -1
-        currentIndex = (currentIndex + delta + items.count) % items.count
+        currentIndex = ((pagingAnchorIndex + pagingStep) % items.count + items.count) % items.count
         if wrapsToFirst {
             navigationLoopFeedback = NavigationLoopFeedback(destination: .first)
         } else if wrapsToLast {
@@ -359,16 +364,17 @@ final class ViewerStore: ObservableObject {
 
     func setViewMode(_ mode: ViewerMode) {
         guard viewMode != mode else { return }
-        pagingTransition = nil
-        swipeController.clearImmediately()
+        resetPagingCoordinate()
         viewMode = mode
         navigationLoopFeedback = nil
         slideshowFeedback = nil
         if mode == .waterfall {
             stopSlideshow()
             isComparing = false
+            ImageCache.shared.trimFullResolution()
         } else {
             resetViewState()
+            Task { await WaterfallImageLoader.shared.clearMemory() }
         }
     }
 
@@ -378,17 +384,16 @@ final class ViewerStore: ObservableObject {
 
     func showInSingleView(_ item: ViewerItem) {
         guard let index = items.firstIndex(of: item) else { return }
-        pagingTransition = nil
-        swipeController.clearImmediately()
         currentIndex = index
+        resetPagingCoordinate()
         viewMode = .single
         resetViewState()
     }
 
     func selectInWaterfall(_ item: ViewerItem) {
         guard viewMode == .waterfall, let index = items.firstIndex(of: item) else { return }
-        pagingTransition = nil
         currentIndex = index
+        resetPagingCoordinate()
     }
 
     func navigateWaterfall(_ direction: WaterfallNavigationDirection) {
@@ -439,8 +444,7 @@ final class ViewerStore: ObservableObject {
     }
 
     func toggleComparison() {
-        pagingTransition = nil
-        swipeController.clearImmediately()
+        resetPagingCoordinate()
         if viewMode == .waterfall {
             setViewMode(.single)
         }
@@ -468,6 +472,14 @@ final class ViewerStore: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([currentItem.url])
     }
 
+    private func resetPagingCoordinate() {
+        pagingEpoch &+= 1
+        pagingStep = 0
+        pagingAnchorIndex = currentIndex
+        pagingTransition = nil
+        swipeController.clearImmediately()
+    }
+
     private func resetViewState() {
         rotationQuarterTurns = 0
         zoomCommand = ZoomCommand(action: .reset)
@@ -476,9 +488,8 @@ final class ViewerStore: ObservableObject {
     private func replacePrimaryComparisonItem(with selected: URL) {
         let availableItems = makeItems(from: siblingImages(around: selected))
         items = availableItems
-        pagingTransition = nil
-        swipeController.clearImmediately()
         currentIndex = availableItems.firstIndex { $0.url == selected } ?? 0
+        resetPagingCoordinate()
         resetViewState()
     }
 

@@ -15,65 +15,81 @@ struct CarouselPage: Identifiable, Equatable, Sendable {
     var id: ID { ID(epoch: epoch, slot: slot, itemID: item.id) }
 }
 
+enum CarouselSyncResult: Equatable, Sendable {
+    case reset
+    case stepped
+    case unchanged
+}
+
 /// Pure state machine governing the virtual horizontal strip of single-view
-/// photos. Retains outgoing pages during rapid-fire navigation so visible
-/// photos never pop out mid-flight, then prunes back to [-1, 0, +1] on settle.
+/// photos. Every slot in an epoch satisfies `index(slot) == (anchorIndex + slot) mod count`,
+/// so coalesced rapid inputs or direction reversals can never duplicate adjacent
+/// images or desync slots from the viewer store.
 struct SinglePhotoCarouselState: Equatable, Sendable {
     static let pageSpacing: CGFloat = 28
     static let maxRetainedRadius = 3
 
     private(set) var epoch = 0
+    private(set) var anchorIndex = 0
     private(set) var center = 0
     private(set) var pages: [CarouselPage] = []
 
-    /// Synchronizes the strip with `items[currentIndex]`.
-    /// Returns `true` when the strip stepped smoothly to an adjacent slot, or
-    /// `false` when it reset immediately (initial open, folder change, jump).
+    /// Synchronizes the strip with the store's monotonic `(epoch, step, anchorIndex)`.
     @discardableResult
     mutating func synchronize(
         items: [ViewerItem],
-        currentIndex: Int,
-        direction: PagingDirection?
-    ) -> Bool {
-        guard !items.isEmpty, items.indices.contains(currentIndex) else {
+        epoch: Int,
+        step: Int,
+        anchorIndex: Int
+    ) -> CarouselSyncResult {
+        guard !items.isEmpty, items.indices.contains(anchorIndex) else {
+            self.epoch = epoch
+            self.anchorIndex = 0
+            center = 0
             pages = []
-            center = 0
-            return false
+            return .reset
         }
 
-        guard !pages.isEmpty, let direction, items.count > 1 else {
-            epoch &+= 1
-            center = 0
-            pages = settledWindow(items: items, currentIndex: currentIndex)
-            return false
+        guard !pages.isEmpty,
+              self.epoch == epoch,
+              self.anchorIndex == anchorIndex,
+              items.count > 1 else {
+            self.epoch = epoch
+            self.anchorIndex = anchorIndex
+            center = step
+            pages = settledWindow(items: items)
+            return .reset
         }
 
-        center += direction == .forward ? 1 : -1
-
-        let required = settledWindow(items: items, currentIndex: currentIndex)
-        var bySlot: [Int: CarouselPage] = [:]
-        bySlot.reserveCapacity(pages.count + required.count)
-
-        let minSlot = center - Self.maxRetainedRadius
-        let maxSlot = center + Self.maxRetainedRadius
-        for page in pages where page.epoch == epoch && page.slot >= minSlot && page.slot <= maxSlot {
-            bySlot[page.slot] = page
-        }
-        for page in required {
-            bySlot[page.slot] = page
+        if center == step {
+            if pages.isEmpty {
+                pages = settledWindow(items: items)
+            }
+            return .unchanged
         }
 
-        pages = bySlot.values.sorted { $0.slot < $1.slot }
-        return true
+        let previousCenter = center
+        center = step
+
+        let existingMin = pages.first?.slot ?? previousCenter
+        let existingMax = pages.last?.slot ?? previousCenter
+        let low = max(min(existingMin, min(previousCenter, center) - 1), center - Self.maxRetainedRadius)
+        let high = min(max(existingMax, max(previousCenter, center) + 1), center + Self.maxRetainedRadius)
+        let slotRange = min(low, center - 1)...max(high, center + 1)
+
+        pages = slotRange.map { slot in
+            page(forSlot: slot, items: items)
+        }
+        return .stepped
     }
 
     /// Prunes trailing outgoing pages once the strip spring finishes settling.
-    mutating func pruneAfterSettle(items: [ViewerItem], currentIndex: Int) {
-        guard !items.isEmpty, items.indices.contains(currentIndex) else {
+    mutating func pruneAfterSettle(items: [ViewerItem]) {
+        guard !items.isEmpty, items.indices.contains(anchorIndex) else {
             pages = []
             return
         }
-        pages = settledWindow(items: items, currentIndex: currentIndex)
+        pages = settledWindow(items: items)
     }
 
     /// Returns unique neighboring URLs prioritized by proximity and travel
@@ -111,13 +127,17 @@ struct SinglePhotoCarouselState: Equatable, Sendable {
         return min(max(normalized, -6), 10)
     }
 
-    private func settledWindow(items: [ViewerItem], currentIndex: Int) -> [CarouselPage] {
-        let count = items.count
-        let radius = count > 1 ? 1 : 0
-        return (-radius...radius).map { distance in
-            let index = ((currentIndex + distance) % count + count) % count
-            return CarouselPage(epoch: epoch, slot: center + distance, item: items[index])
+    private func settledWindow(items: [ViewerItem]) -> [CarouselPage] {
+        let radius = items.count > 1 ? 1 : 0
+        return ((center - radius)...(center + radius)).map { slot in
+            page(forSlot: slot, items: items)
         }
+    }
+
+    private func page(forSlot slot: Int, items: [ViewerItem]) -> CarouselPage {
+        let count = items.count
+        let index = ((anchorIndex + slot) % count + count) % count
+        return CarouselPage(epoch: epoch, slot: slot, item: items[index])
     }
 }
 

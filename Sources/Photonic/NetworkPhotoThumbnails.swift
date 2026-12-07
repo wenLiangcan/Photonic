@@ -10,7 +10,14 @@ actor NetworkPreviewReader {
     private let sources = NSCache<NSString, CGImageSource>()
 
     init() {
-        sources.totalCostLimit = 12 * 1024 * 1024
+        // Bound cached incremental CGImageSources tightly because Lightroom
+        // JPEGs carry large XMP tag trees (~200–400 KB parsed per source).
+        sources.countLimit = 24
+        sources.totalCostLimit = 4 * 1024 * 1024
+    }
+
+    func clearSources() {
+        sources.removeAllObjects()
     }
 
     func aspectRatio(for item: ViewerItem) -> CGFloat? {

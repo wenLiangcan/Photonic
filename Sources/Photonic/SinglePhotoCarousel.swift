@@ -3,6 +3,8 @@ import SwiftUI
 
 struct SinglePhotoCarousel: View {
     private struct NavigationKey: Equatable {
+        let epoch: Int
+        let step: Int
         let itemID: String
         let transitionID: UUID?
         let itemCount: Int
@@ -25,6 +27,8 @@ struct SinglePhotoCarousel: View {
 
     private var navigationKey: NavigationKey {
         NavigationKey(
+            epoch: viewer.pagingEpoch,
+            step: viewer.pagingStep,
             itemID: item.id,
             transitionID: transition?.id,
             itemCount: viewer.items.count
@@ -32,43 +36,55 @@ struct SinglePhotoCarousel: View {
     }
 
     var body: some View {
-        ZStack {
+        Group {
             if reduceMotion {
-                CarouselPhoto(
-                    item: item,
-                    selected: true,
-                    isSliding: false,
-                    rotation: rotationDegrees,
-                    zoomCommand: zoomCommand,
-                    onSingleClick: onSingleClick
-                )
-                .id(item.id)
-                .transition(.opacity)
-            } else {
-                ForEach(state.pages) { page in
-                    let selected = page.slot == state.center
+                ZStack {
                     CarouselPhoto(
-                        item: page.item,
-                        selected: selected,
-                        isSliding: isSliding || swipeController.isDragging,
+                        item: item,
+                        selected: true,
+                        isSliding: false,
                         rotation: rotationDegrees,
                         zoomCommand: zoomCommand,
                         onSingleClick: onSingleClick
                     )
-                    .allowsHitTesting(selected)
-                    .accessibilityHidden(!selected)
-                    .modifier(CarouselPageTransform(
-                        slot: CGFloat(page.slot),
-                        stripPosition: stripPosition,
-                        dragPages: interactiveDragPages,
-                        pageSpacing: SinglePhotoCarouselState.pageSpacing
-                    ))
+                    .id(item.id)
+                    .transition(.opacity)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .animation(.easeOut(duration: 0.16), value: item.id)
+            } else {
+                ZStack {
+                    ForEach(state.pages) { page in
+                        let selected = page.slot == state.center
+                        CarouselPhoto(
+                            item: page.item,
+                            selected: selected,
+                            isSliding: isSliding || swipeController.isDragging,
+                            rotation: rotationDegrees,
+                            zoomCommand: zoomCommand,
+                            onSingleClick: onSingleClick
+                        )
+                        .allowsHitTesting(selected)
+                        .accessibilityHidden(!selected)
+                        .modifier(CarouselSlotPosition(
+                            slot: CGFloat(page.slot),
+                            pageSpacing: SinglePhotoCarouselState.pageSpacing
+                        ))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Animate the container strip rather than individual pages so
+                // newly inserted slots during rapid multi-step bursts always
+                // ride smoothly from offscreen and never pop in over center.
+                .modifier(CarouselStripTransform(
+                    stripPosition: stripPosition,
+                    dragPages: interactiveDragPages,
+                    pageSpacing: SinglePhotoCarouselState.pageSpacing
+                ))
+                .clipped()
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
-        .animation(reduceMotion ? .easeOut(duration: 0.16) : nil, value: item.id)
         .onChange(of: navigationKey, initial: true) { _, _ in
             handleNavigationChange()
         }
@@ -90,17 +106,17 @@ struct SinglePhotoCarousel: View {
     }
 
     private func handleNavigationChange() {
-        let direction = transition?.direction
-        let stepped = state.synchronize(
+        let syncResult = state.synchronize(
             items: viewer.items,
-            currentIndex: viewer.currentIndex,
-            direction: direction
+            epoch: viewer.pagingEpoch,
+            step: viewer.pagingStep,
+            anchorIndex: viewer.pagingAnchorIndex
         )
 
         let prefetchURLs = SinglePhotoCarouselState.prefetchURLs(
             items: viewer.items,
             currentIndex: viewer.currentIndex,
-            direction: direction
+            direction: transition?.direction
         )
         ImageCache.shared.prefetchPreviews(for: prefetchURLs)
 
@@ -115,7 +131,8 @@ struct SinglePhotoCarousel: View {
             return
         }
 
-        if !stepped {
+        switch syncResult {
+        case .reset:
             slideGeneration &+= 1
             var tx = Transaction()
             tx.disablesAnimations = true
@@ -125,6 +142,15 @@ struct SinglePhotoCarousel: View {
                 isSliding = false
             }
             return
+        case .unchanged:
+            if interactiveDragPages != 0 {
+                withAnimation(.spring(duration: 0.26, bounce: 0.0)) {
+                    interactiveDragPages = 0
+                }
+            }
+            return
+        case .stepped:
+            break
         }
 
         slideGeneration &+= 1
@@ -152,7 +178,7 @@ struct SinglePhotoCarousel: View {
         } completion: {
             guard slideGeneration == generation else { return }
             isSliding = false
-            state.pruneAfterSettle(items: viewer.items, currentIndex: viewer.currentIndex)
+            state.pruneAfterSettle(items: viewer.items)
         }
     }
 
@@ -172,11 +198,22 @@ struct SinglePhotoCarousel: View {
     }
 }
 
-/// GPU-composited horizontal translation in normalized page coordinates.
-/// Because viewport width (`size.width`) is read live inside `effectValue(size:)`
-/// and never placed in `animatableData`, window resizing never drifts or animates.
-private struct CarouselPageTransform: GeometryEffect {
+/// Static per-page slot offset in live viewport units (non-animatable so window
+/// resizing tracks immediately with zero drift).
+private struct CarouselSlotPosition: GeometryEffect {
     let slot: CGFloat
+    let pageSpacing: CGFloat
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        let stride = size.width + pageSpacing
+        return ProjectionTransform(CGAffineTransform(translationX: slot * stride, y: 0))
+    }
+}
+
+/// GPU-composited horizontal translation of the entire strip in normalized page
+/// coordinates. Viewport width (`size.width`) is read live inside `effectValue`
+/// and never placed in `animatableData`, so resizing never drifts or animates.
+private struct CarouselStripTransform: GeometryEffect {
     var stripPosition: CGFloat
     var dragPages: CGFloat
     let pageSpacing: CGFloat
@@ -191,12 +228,17 @@ private struct CarouselPageTransform: GeometryEffect {
 
     func effectValue(size: CGSize) -> ProjectionTransform {
         let stride = size.width + pageSpacing
-        let dx = (slot - (stripPosition + dragPages)) * stride
+        let dx = -(stripPosition + dragPages) * stride
         return ProjectionTransform(CGAffineTransform(translationX: dx, y: 0))
     }
 }
 
 private struct CarouselPhoto: View {
+    private struct DetailTaskKey: Equatable {
+        let selected: Bool
+        let requiredPixelSize: Int
+    }
+
     let item: ViewerItem
     let selected: Bool
     let isSliding: Bool
@@ -205,7 +247,8 @@ private struct CarouselPhoto: View {
     let onSingleClick: () -> Void
 
     @State private var preview: CachedPhotoPreview?
-    @State private var original: NSImage?
+    @State private var detail: CachedDetailPhoto?
+    @State private var requiredPixelSize = ImageCache.previewMaxPixelSize
     @State private var failed = false
     @State private var showLoadingIndicator = false
     @State private var lastRotation = 0.0
@@ -215,44 +258,52 @@ private struct CarouselPhoto: View {
         preview ?? ImageCache.shared.cachedPreview(for: item.url)
     }
 
-    private var displayedImage: NSImage? {
-        if let original { return original }
-        if let resolvedPreview { return resolvedPreview.image }
-        return ImageCache.shared.cachedFullImage(for: item.url)
+    private var resolvedDetail: CachedDetailPhoto? {
+        detail ?? ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: requiredPixelSize)
     }
 
-    private var showingFullResolution: Bool {
-        original != nil || (resolvedPreview == nil && ImageCache.shared.cachedFullImage(for: item.url) != nil)
+    private var displayedPhoto: DecodedPhoto? {
+        if let detail { return detail.photo }
+        if let resolvedPreview { return resolvedPreview.photo }
+        return ImageCache.shared.cachedDetailPhoto(for: item.url)?.photo
     }
 
     private var nativePixelSize: CGSize? {
-        showingFullResolution ? nil : resolvedPreview?.nativePixelSize
+        if let detail { return detail.nativePixelSize }
+        if let resolvedPreview { return resolvedPreview.nativePixelSize }
+        return ImageCache.shared.cachedDetailPhoto(for: item.url)?.nativePixelSize
     }
 
     private var isOpaque: Bool {
+        if let detail { return detail.isOpaque }
         if let resolvedPreview { return resolvedPreview.isOpaque }
-        if let full = original ?? ImageCache.shared.cachedFullImage(for: item.url) {
-            return full.isPhotonicOpaque
+        if let cached = ImageCache.shared.cachedDetailPhoto(for: item.url) {
+            return cached.isOpaque
         }
         return false
     }
 
     var body: some View {
         ZStack {
-            if let image = displayedImage {
+            if let photo = displayedPhoto {
                 ImageCanvas(
                     item: item,
-                    image: image,
+                    photo: photo,
                     nativePixelSize: nativePixelSize,
                     isOpaque: isOpaque,
                     rotationDegrees: selected ? rotation : lastRotation,
                     zoomCommand: selected ? zoomCommand : offscreenResetCommand,
-                    onSingleClick: onSingleClick
+                    onSingleClick: onSingleClick,
+                    onRequiredPixelSizeChange: { nextPixels in
+                        if nextPixels != requiredPixelSize {
+                            requiredPixelSize = nextPixels
+                        }
+                    }
                 )
             } else if failed {
                 ContentUnavailableView("Unable to display image", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
-            } else if showLoadingIndicator {
+            } else if selected && showLoadingIndicator {
                 ProgressView()
                     .controlSize(.small)
             }
@@ -265,81 +316,118 @@ private struct CarouselPhoto: View {
             if selected {
                 lastRotation = rotation
                 offscreenResetCommand = nil
+            } else {
+                showLoadingIndicator = false
             }
         }
         .task(id: item.url) {
             if let cached = ImageCache.shared.cachedPreview(for: item.url) {
                 preview = cached
+                failed = false
+                showLoadingIndicator = false
                 return
             }
-            if let cachedFull = ImageCache.shared.cachedFullImage(for: item.url) {
-                original = cachedFull
+            if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url) {
+                detail = cachedDetail
+                failed = false
+                showLoadingIndicator = false
                 return
             }
 
-            let indicatorTask = Task {
-                try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled else { return }
-                if displayedImage == nil && !failed {
-                    showLoadingIndicator = true
-                }
-            }
-            defer { indicatorTask.cancel() }
-
-            let loaded = await ImageCache.shared.loadPreview(for: item.url)
+            let loaded = await ImageCache.shared.loadPreview(
+                for: item.url,
+                priority: selected ? .high : .normal
+            )
             guard !Task.isCancelled else { return }
             if let loaded {
                 preview = loaded
-                showLoadingIndicator = false
-            } else if selected {
-                let fallback = await ImageCache.shared.loadImage(for: item.url)
-                guard !Task.isCancelled else { return }
-                original = fallback
-                failed = fallback == nil
+                failed = false
                 showLoadingIndicator = false
             }
         }
-        .task(id: selected) {
+        .task(id: DetailTaskKey(selected: selected, requiredPixelSize: requiredPixelSize)) {
             if selected {
-                if original != nil || resolvedPreview?.isFullResolution == true {
+                ImageCache.shared.prioritizePreview(for: item.url)
+                if displayedPhoto == nil {
+                    failed = false
+                }
+
+                let indicatorTask = Task {
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
+                    if displayedPhoto == nil && !failed {
+                        showLoadingIndicator = true
+                    }
+                }
+                defer {
+                    indicatorTask.cancel()
+                    showLoadingIndicator = false
+                }
+
+                if resolvedPreview == nil && detail == nil {
+                    if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: requiredPixelSize) {
+                        detail = cachedDetail
+                        failed = false
+                        return
+                    }
+                    if let loadedPreview = await ImageCache.shared.loadPreview(for: item.url, priority: .high) {
+                        guard !Task.isCancelled else { return }
+                        preview = loadedPreview
+                        failed = false
+                        indicatorTask.cancel()
+                        showLoadingIndicator = false
+                    }
+                }
+
+                guard !Task.isCancelled else { return }
+
+                // Upgrade on demand whenever the current display size or zoom
+                // needs sharper pixels than the slide preview, or for animated
+                // multi-frame images (GIF) or preview fallbacks.
+                let targetPixels = requiredPixelSize
+                if let currentDetail = detail, currentDetail.satisfies(maxPixelSize: targetPixels) {
+                    failed = false
                     return
                 }
-                if isSliding {
-                    // Defer full-resolution GPU texture upload until after the
-                    // slide finishes so 120Hz frame pacing stays rock solid.
+                if let currentPreview = resolvedPreview, currentPreview.satisfies(maxPixelSize: targetPixels) {
+                    failed = false
+                    return
+                }
+
+                let isZoomDemand = targetPixels >= 7168
+                if resolvedPreview != nil && isSliding && !isZoomDemand {
+                    // Wait for the 120Hz slide animation to settle before uploading
+                    // the display-resolution bitmap.
                     try? await Task.sleep(for: .milliseconds(340))
                     guard !Task.isCancelled else { return }
                 }
-                if let cachedFull = ImageCache.shared.cachedFullImage(for: item.url) {
-                    original = cachedFull
+
+                if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: targetPixels) {
+                    detail = cachedDetail
+                    failed = false
                     return
                 }
-                let image = await ImageCache.shared.loadImage(for: item.url)
+
+                let loaded = await ImageCache.shared.loadDetailPhoto(for: item.url, maxPixelSize: targetPixels)
                 guard !Task.isCancelled else { return }
-                original = image
-                failed = image == nil && resolvedPreview == nil
-                showLoadingIndicator = false
+                if let loaded {
+                    detail = loaded
+                    failed = false
+                } else if resolvedPreview == nil {
+                    failed = true
+                }
             } else {
+                showLoadingIndicator = false
                 // Keep the outgoing photo's visual state while it slides offscreen,
-                // then release full-res memory and reset zoom/rotation cleanly so
-                // peeking back at it later shows a fresh 100% centered frame.
+                // then release heavy detail bitmaps and reset zoom/rotation cleanly.
                 try? await Task.sleep(for: .milliseconds(380))
                 guard !Task.isCancelled else { return }
                 if resolvedPreview != nil {
-                    original = nil
+                    detail = nil
                 }
                 lastRotation = 0
                 offscreenResetCommand = ZoomCommand(action: .reset)
             }
         }
-    }
-}
-
-private extension NSImage {
-    var isPhotonicOpaque: Bool {
-        guard let cgImage = cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return false
-        }
-        return PhotoLoader.isOpaque(cgImage)
     }
 }
