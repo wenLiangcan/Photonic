@@ -171,9 +171,27 @@ final class ViewerStore: ObservableObject {
     private let releasesCachesWithoutWindow: Bool
     private var slideshowTask: Task<Void, Never>?
     private var openPanel: NSOpenPanel?
-    private let supportedExtensions: Set<String> = [
-        "jpg", "jpeg", "png", "heic", "heif", "hif", "gif", "tif", "tiff", "bmp", "webp", "avif", "jxl", "exr"
+    static let supportedExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "heic", "heif", "hif", "gif", "tif", "tiff", "bmp", "webp", "avif", "avifs", "jxl", "exr"
     ]
+
+    static func allowedOpenPanelContentTypes(selectingComparison: Bool) -> [UTType] {
+        var allowedContentTypes: [UTType] = [.image]
+        let explicitTypes: [UTType?] = [
+            UTType("public.avif"),
+            UTType("public.avis"),
+            UTType(filenameExtension: "hif"),
+            UTType(filenameExtension: "avif"),
+            UTType(filenameExtension: "avifs")
+        ]
+        for type in explicitTypes.compactMap({ $0 }) where !allowedContentTypes.contains(type) {
+            allowedContentTypes.append(type)
+        }
+        if !selectingComparison {
+            allowedContentTypes.append(.folder)
+        }
+        return allowedContentTypes
+    }
 
     init(
         imageCache: ImageCache = .shared,
@@ -215,14 +233,7 @@ final class ViewerStore: ObservableObject {
             ? "Choose an image for side \(comparisonSide.rawValue)"
             : "Open an image or folder"
         panel.prompt = selectingComparison ? "Choose" : "Open"
-        var allowedContentTypes: [UTType] = [.image]
-        if let hifType = UTType(filenameExtension: "hif") {
-            allowedContentTypes.append(hifType)
-        }
-        if !selectingComparison {
-            allowedContentTypes.append(.folder)
-        }
-        panel.allowedContentTypes = allowedContentTypes
+        panel.allowedContentTypes = Self.allowedOpenPanelContentTypes(selectingComparison: selectingComparison)
         panel.canChooseFiles = true
         panel.canChooseDirectories = !selectingComparison
         panel.allowsMultipleSelection = !selectingComparison
@@ -352,10 +363,27 @@ final class ViewerStore: ObservableObject {
             guard !peerReopened else { return }
             cache.clear()
             loader.clearThumbnailCache()
-            malloc_zone_pressure_relief(nil, 0)
-            if let purgeable = malloc_default_purgeable_zone() {
-                malloc_zone_pressure_relief(purgeable, 0)
+            Self.relieveMallocZones()
+
+            // ImageIO / MediaToolbox (AVIF, HEIC) retains decoded IOSurface pools
+            // for ~1.5–2s after the last image releases. Run a second lightweight
+            // relief pass once those pools expire so freed pages return promptly.
+            try? await Task.sleep(for: .milliseconds(2200))
+            guard !Task.isCancelled else { return }
+            Self.activeStores = Self.activeStores.filter { $0.value.store != nil }
+            let stillActive = Self.activeStores.values.contains {
+                guard let store = $0.store else { return false }
+                return store.imageCache === cache && store.currentItem != nil
             }
+            guard !stillActive else { return }
+            Self.relieveMallocZones()
+        }
+    }
+
+    private static func relieveMallocZones() {
+        malloc_zone_pressure_relief(nil, 0)
+        if let purgeable = malloc_default_purgeable_zone() {
+            malloc_zone_pressure_relief(purgeable, 0)
         }
     }
 
@@ -605,7 +633,7 @@ final class ViewerStore: ObservableObject {
     }
 
     private func isSupportedImage(_ url: URL) -> Bool {
-        supportedExtensions.contains(url.pathExtension.lowercased())
+        Self.supportedExtensions.contains(url.pathExtension.lowercased())
     }
 
     private func isDirectory(_ url: URL) -> Bool {

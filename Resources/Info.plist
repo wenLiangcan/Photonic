@@ -49,6 +49,7 @@
                 <string>bmp</string>
                 <string>webp</string>
                 <string>avif</string>
+                <string>avifs</string>
                 <string>jxl</string>
                 <string>exr</string>
             </array>
@@ -57,6 +58,8 @@
             <key>LSItemContentTypes</key>
             <array>
                 <string>public.image</string>
+                <string>public.avif</string>
+                <string>public.avis</string>
             </array>
         </dict>
         <dict>
@@ -70,6 +73,30 @@
             <array>
                 <string>public.folder</string>
             </array>
+        </dict>
+    </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.image</string>
+            </array>
+            <key>UTTypeDescription</key>
+            <string>AV1 Image File Sequence</string>
+            <key>UTTypeIdentifier</key>
+            <string>public.avis</string>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>avifs</string>
+                </array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>image/avif-sequence</string>
+                </array>
+            </dict>
         </dict>
     </array>
 </dict>

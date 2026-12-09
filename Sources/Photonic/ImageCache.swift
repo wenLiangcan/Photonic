@@ -1,6 +1,7 @@
 import Accelerate
 import AppKit
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
 
@@ -876,7 +877,7 @@ enum PhotoLoader {
                       let data = readCancellableData(url, isCancelled: isCancelled) else { return nil }
                 return .multiFrameData(data)
             }
-            // Keep AppKit's representation handling for multi-frame images (GIF/animated WebP).
+            // Keep AppKit's representation handling for multi-frame images (GIF/animated WebP/AVIF).
             guard CGImageSourceGetCount(source) == 1,
                   let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? Int,
@@ -1009,6 +1010,10 @@ enum PhotoLoader {
         }
 
         var decoded = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary)
+        if decoded == nil, decodeOptions[kCGImageSourceSubsampleFactor] != nil, !isCancelled() {
+            decodeOptions.removeValue(forKey: kCGImageSourceSubsampleFactor)
+            decoded = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary)
+        }
         if decoded == nil, !isCancelled() {
             decodeOptions.removeValue(forKey: kCGImageSourceDecodeRequest)
             decoded = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary)
@@ -1170,9 +1175,12 @@ enum PhotoLoader {
 
     /// Copies pixels from `decoded` into the caller-owned `mmap` buffer.
     /// Uses `vImageBuffer_InitWithCGImage` on supported formats and falls back to
-    /// direct `CGContext` rendering into the `mmap` buffer for packed 10-bit HDR
-    /// pixel formats (such as `kCGImagePixelFormatRGB101010` from Ultra HDR JPEGs)
-    /// that `vImageBuffer_InitWithCGImage` rejects with `kvImageInvalidImageFormat`.
+    /// `CIContext.render(toBitmap:)` into the `mmap` buffer for packed 10-bit pixel
+    /// formats (such as `kCGImagePixelFormatRGB101010` from 10-bit SDR/HDR AVIFs
+    /// and Ultra HDR JPEGs) that `vImageBuffer_InitWithCGImage` rejects with
+    /// `kvImageInvalidImageFormat`. Avoiding `CGContext.draw` prevents CoreGraphics's
+    /// process-global RIP cache (`ripc_AcquireRIPImageData`) from permanently pinning
+    /// decoded non-volatile `IOSurface` buffers after images are closed.
     private static func populateMappedBuffer(
         from decoded: CGImage,
         into target: inout MappedBitmapBuffer,
@@ -1180,6 +1188,7 @@ enum PhotoLoader {
         activeColorSpace: inout CGColorSpace,
         useHDR: Bool
     ) -> Bool {
+        let savedBuffer = target.buffer
         let initError = vImageBuffer_InitWithCGImage(
             &target.buffer,
             &format,
@@ -1190,8 +1199,11 @@ enum PhotoLoader {
         if initError == kvImageNoError {
             return true
         }
+        // `vImageBuffer_InitWithCGImage` zeroes `width`/`height` on failure
+        // (e.g., `kvImageInvalidImageFormat` on 10-bit packed RGB101010 AVIFs).
+        target.buffer = savedBuffer
 
-        if drawIntoMappedBuffer(
+        if renderIntoMappedBuffer(
             decoded,
             into: &target,
             format: &format,
@@ -1204,6 +1216,7 @@ enum PhotoLoader {
         if let fallbackSpace = fallbackColorSpace(useHDR: useHDR) {
             activeColorSpace = fallbackSpace
             format.colorSpace = Unmanaged.passUnretained(activeColorSpace)
+            target.buffer = savedBuffer
             if vImageBuffer_InitWithCGImage(
                 &target.buffer,
                 &format,
@@ -1213,7 +1226,8 @@ enum PhotoLoader {
             ) == kvImageNoError {
                 return true
             }
-            return drawIntoMappedBuffer(
+            target.buffer = savedBuffer
+            return renderIntoMappedBuffer(
                 decoded,
                 into: &target,
                 format: &format,
@@ -1224,7 +1238,10 @@ enum PhotoLoader {
         return false
     }
 
-    private static func drawIntoMappedBuffer(
+    /// Renders `decoded` directly into the `mmap`-backed buffer via a non-caching
+    /// `CIContext`, bypassing CoreGraphics's global RIP image cache so ImageIO /
+    /// MediaToolbox `IOSurface`s can be released completely once the photo closes.
+    private static func renderIntoMappedBuffer(
         _ decoded: CGImage,
         into target: inout MappedBitmapBuffer,
         format: inout vImage_CGImageFormat,
@@ -1234,47 +1251,50 @@ enum PhotoLoader {
         guard let ptr = target.buffer.data else { return false }
         let width = Int(target.buffer.width)
         let height = Int(target.buffer.height)
-        let bpc = Int(format.bitsPerComponent)
-        let rowBytes = target.buffer.rowBytes
+        guard width > 0, height > 0 else { return false }
 
-        var candidateSpaces: [CGColorSpace] = [activeColorSpace]
-        if let fallback = fallbackColorSpace(useHDR: useHDR), fallback != activeColorSpace {
-            candidateSpaces.append(fallback)
+        let targetColorSpace: CGColorSpace
+        if activeColorSpace.model == .rgb, activeColorSpace.supportsOutput {
+            targetColorSpace = activeColorSpace
+        } else if let fallback = fallbackColorSpace(useHDR: useHDR) {
+            targetColorSpace = fallback
+        } else {
+            return false
         }
-        var candidateBitmapInfos: [CGBitmapInfo] = [format.bitmapInfo]
+
+        let ciImage = CIImage(cgImage: decoded)
+        let ciFormat: CIFormat = useHDR ? .RGBAh : .BGRA8
+        let options: [CIContextOption: Any] = [
+            .cacheIntermediates: false,
+            .useSoftwareRenderer: true,
+            .workingFormat: useHDR ? CIFormat.RGBAh : CIFormat.BGRA8
+        ]
+        let ciContext = CIContext(options: options)
+        ciContext.render(
+            ciImage,
+            toBitmap: ptr,
+            rowBytes: target.buffer.rowBytes,
+            bounds: CGRect(x: 0, y: 0, width: width, height: height),
+            format: ciFormat,
+            colorSpace: targetColorSpace
+        )
+        ciContext.clearCaches()
+
+        activeColorSpace = targetColorSpace
+        format.colorSpace = Unmanaged.passUnretained(activeColorSpace)
         if useHDR {
-            let premul = CGBitmapInfo(
+            format.bitmapInfo = CGBitmapInfo(
                 rawValue: CGBitmapInfo.floatComponents.rawValue
                     | CGBitmapInfo.byteOrder16Little.rawValue
-                    | CGImageAlphaInfo.premultipliedLast.rawValue
+                    | (isOpaque(decoded) ? CGImageAlphaInfo.noneSkipLast.rawValue : CGImageAlphaInfo.premultipliedLast.rawValue)
             )
-            if premul != format.bitmapInfo {
-                candidateBitmapInfos.append(premul)
-            }
+        } else {
+            format.bitmapInfo = CGBitmapInfo(
+                rawValue: CGBitmapInfo.byteOrder32Little.rawValue
+                    | (isOpaque(decoded) ? CGImageAlphaInfo.noneSkipFirst.rawValue : CGImageAlphaInfo.premultipliedFirst.rawValue)
+            )
         }
-
-        for space in candidateSpaces {
-            for bitmapInfo in candidateBitmapInfos {
-                if let context = CGContext(
-                    data: ptr,
-                    width: width,
-                    height: height,
-                    bitsPerComponent: bpc,
-                    bytesPerRow: rowBytes,
-                    space: space,
-                    bitmapInfo: bitmapInfo.rawValue
-                ) {
-                    context.interpolationQuality = .none
-                    context.setBlendMode(.copy)
-                    context.draw(decoded, in: CGRect(x: 0, y: 0, width: width, height: height))
-                    activeColorSpace = space
-                    format.colorSpace = Unmanaged.passUnretained(activeColorSpace)
-                    format.bitmapInfo = bitmapInfo
-                    return true
-                }
-            }
-        }
-        return false
+        return true
     }
 
     private static func sourceHasHDRGainMap(_ source: CGImageSource) -> Bool {
@@ -1324,7 +1344,8 @@ enum PhotoLoader {
             let initialHeadroom: Float
             if sourceHeadroom >= 1.0 {
                 initialHeadroom = sourceHeadroom
-            } else if CGColorSpaceUsesITUR_2100TF(colorSpace) {
+            } else if CGColorSpaceUsesITUR_2100TF(colorSpace)
+                || source.colorSpace.map(CGColorSpaceUsesITUR_2100TF) == true {
                 initialHeadroom = Self.defaultITUR2100Headroom
             } else {
                 initialHeadroom = 0.0
