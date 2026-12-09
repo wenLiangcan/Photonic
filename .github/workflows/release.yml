@@ -34,7 +34,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Run isolated interaction regression tests
-        run: bash scripts/test.sh
+        run: bash scripts/test.sh --no-parallel
 
       - name: Build Apple silicon DMG
         env:
