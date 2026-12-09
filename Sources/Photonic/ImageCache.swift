@@ -138,6 +138,7 @@ final class ImageCache {
 
     private let fullCache: MemoryBudgetCache<URL, CachedDetailPhoto>
     private let previewCache: MemoryBudgetCache<URL, CachedPhotoPreview>
+    private let hdrSettings: HDRDisplaySettings
     private let selectedPreviewQueue: OperationQueue
     private let backgroundPreviewQueue: OperationQueue
     private let fullQueue: OperationQueue
@@ -158,10 +159,12 @@ final class ImageCache {
     init(
         previewMaxBytes: Int = defaultPreviewCacheBytes,
         detailMaxBytes: Int = defaultDetailCacheBytes,
-        monitorMemoryPressure: Bool = true
+        monitorMemoryPressure: Bool = true,
+        hdrSettings: HDRDisplaySettings = .shared
     ) {
         self.previewCache = MemoryBudgetCache(maxBytes: previewMaxBytes, maxCount: 14)
         self.fullCache = MemoryBudgetCache(maxBytes: detailMaxBytes, maxCount: 6)
+        self.hdrSettings = hdrSettings
 
         // Dedicated bounded queues keep blocking ImageIO disk/SMB decodes off
         // Swift's cooperative thread pool, and separate background prefetches
@@ -263,13 +266,42 @@ final class ImageCache {
     }
 
     /// Synchronous helper used by side-by-side comparison panes.
-    func image(for url: URL) -> NSImage? {
+    func comparisonPhoto(for url: URL) -> CachedDetailPhoto? {
         if let cached = fullCache.value(forKey: url), cached.isFullResolution {
-            switch cached.photo {
-            case .nsImage(let image, _):
-                return image
-            case .cgImage(let cgImage, _):
-                return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            return cached
+        }
+        let preferHDR = hdrSettings.isEffectivelyEnabled
+        if let frame = PhotoLoader.decodeDetailSync(
+            url,
+            maxPixelSize: Self.fullMaxPixelSize,
+            preferHDR: preferHDR
+        ) {
+            switch frame {
+            case .cgImage(let cgImage, let nativeSize, let isFullResolution, let isOpaque, let bitmapBytes):
+                let decoded = DecodedPhoto.cgImage(cgImage, bitmapBytes: bitmapBytes)
+                let detail = CachedDetailPhoto(
+                    photo: decoded,
+                    nativePixelSize: nativeSize,
+                    decodedMaxPixelSize: max(cgImage.width, cgImage.height),
+                    isFullResolution: isFullResolution,
+                    isOpaque: isOpaque
+                )
+                fullCache.insert(detail, forKey: url, cost: bitmapBytes)
+                return detail
+            case .multiFrameData(let data):
+                if let image = NSImage(data: data) {
+                    let cost = max(data.count, image.pixelCost)
+                    let decoded = DecodedPhoto.nsImage(image, bitmapBytes: cost)
+                    let detail = CachedDetailPhoto(
+                        photo: decoded,
+                        nativePixelSize: decoded.pixelSize,
+                        decodedMaxPixelSize: decoded.longestPixelEdge,
+                        isFullResolution: true,
+                        isOpaque: decoded.isOpaque
+                    )
+                    fullCache.insert(detail, forKey: url, cost: cost)
+                    return detail
+                }
             }
         }
         guard let image = NSImage(contentsOf: url) else { return nil }
@@ -283,7 +315,17 @@ final class ImageCache {
             isOpaque: photo.isOpaque
         )
         fullCache.insert(detail, forKey: url, cost: cost)
-        return image
+        return detail
+    }
+
+    func image(for url: URL) -> NSImage? {
+        guard let detail = comparisonPhoto(for: url) else { return nil }
+        switch detail.photo {
+        case .nsImage(let image, _):
+            return image
+        case .cgImage(let cgImage, _):
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        }
     }
 
     func prioritizePreview(for url: URL) {
@@ -370,6 +412,7 @@ final class ImageCache {
         } else {
             let operation = BlockOperation()
             let operationID = UUID()
+            let preferHDR = hdrSettings.isEffectivelyEnabled
             operation.queuePriority = .veryHigh
             let created = InFlightLoad<CachedDetailPhoto>(
                 operation: operation,
@@ -390,6 +433,7 @@ final class ImageCache {
                     let frame = PhotoLoader.decodeDetailSync(
                         url,
                         maxPixelSize: targetMax,
+                        preferHDR: preferHDR,
                         isCancelled: { operation.isCancelled }
                     )
                     let cancelled = operation.isCancelled
@@ -556,6 +600,7 @@ final class ImageCache {
         url: URL
     ) {
         let maxPixelSize = Self.previewMaxPixelSize
+        let preferHDR = hdrSettings.isEffectivelyEnabled
         operation.addExecutionBlock { [weak self, weak operation, weak load] in
             autoreleasepool {
                 guard let operation, !operation.isCancelled else {
@@ -568,6 +613,7 @@ final class ImageCache {
                 let frame = PhotoLoader.decodePreviewSync(
                     url,
                     maxPixelSize: maxPixelSize,
+                    preferHDR: preferHDR,
                     isCancelled: { operation.isCancelled }
                 )
                 let cancelled = operation.isCancelled
@@ -773,6 +819,7 @@ enum PhotoLoader {
     static func decodePreviewSync(
         _ url: URL,
         maxPixelSize: Int = 2048,
+        preferHDR: Bool = false,
         isCancelled: () -> Bool = { false }
     ) -> Preview? {
         autoreleasepool {
@@ -797,6 +844,7 @@ enum PhotoLoader {
                 rawHeight: height,
                 orientation: orientation,
                 maxPixelSize: targetMax,
+                preferHDR: preferHDR,
                 isCancelled: isCancelled
             ), !isCancelled() else { return nil }
 
@@ -818,6 +866,7 @@ enum PhotoLoader {
     static func decodeDetailSync(
         _ url: URL,
         maxPixelSize: Int = 12_288,
+        preferHDR: Bool = false,
         isCancelled: () -> Bool = { false }
     ) -> DetailImage? {
         autoreleasepool {
@@ -848,6 +897,7 @@ enum PhotoLoader {
                 rawHeight: height,
                 orientation: orientation,
                 maxPixelSize: targetMax,
+                preferHDR: preferHDR,
                 isCancelled: isCancelled
             ) else {
                 guard !isCancelled(),
@@ -876,15 +926,34 @@ enum PhotoLoader {
         }
     }
 
+    private static let defaultITUR2100Headroom: Float = 8.0
+
+    static func isHDRImage(_ image: CGImage) -> Bool {
+        if #available(macOS 15.0, *) {
+            let headroom = image.contentHeadroom
+            if headroom > 1.0 { return true }
+            if headroom == 1.0 { return false }
+        }
+        guard let colorSpace = image.colorSpace else { return false }
+        if CGColorSpaceUsesITUR_2100TF(colorSpace) { return true }
+        if CGColorSpaceUsesExtendedRange(colorSpace),
+           image.bitmapInfo.contains(.floatComponents) || image.bitsPerComponent > 8 {
+            return true
+        }
+        return false
+    }
+
     /// Page-aligned anonymous `mmap` buffer whose physical pages return directly
     /// to the OS on `munmap`, bypassing `libmalloc`'s `Malloc Large (empty)` cache.
     private struct MappedBitmapBuffer {
         var buffer: vImage_Buffer
         let byteCount: Int
 
-        init?(width: Int, height: Int) {
-            guard width > 0, height > 0 else { return nil }
-            let rowBytes = ((width * 4) + 63) & ~63
+        init?(width: Int, height: Int, bytesPerPixel: Int = 4) {
+            guard width > 0, height > 0, bytesPerPixel > 0 else { return nil }
+            let (rawRowBytes, rowOverflow) = width.multipliedReportingOverflow(by: bytesPerPixel)
+            guard !rowOverflow else { return nil }
+            let rowBytes = (rawRowBytes + 63) & ~63
             let (total, overflow) = rowBytes.multipliedReportingOverflow(by: height)
             guard !overflow, total > 0 else { return nil }
             let ptr = mmap(nil, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
@@ -920,6 +989,7 @@ enum PhotoLoader {
         rawHeight: Int,
         orientation: Int,
         maxPixelSize: Int,
+        preferHDR: Bool = false,
         isCancelled: () -> Bool
     ) -> CGImage? {
         guard !isCancelled(), rawWidth > 0, rawHeight > 0, maxPixelSize > 0 else { return nil }
@@ -927,7 +997,8 @@ enum PhotoLoader {
         let longestEdge = max(rawWidth, rawHeight)
         var decodeOptions: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
-            kCGImageSourceShouldCacheImmediately: false
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceDecodeRequest: preferHDR ? kCGImageSourceDecodeToHDR : kCGImageSourceDecodeToSDR
         ]
         if longestEdge >= maxPixelSize * 8 {
             decodeOptions[kCGImageSourceSubsampleFactor] = 8
@@ -937,34 +1008,39 @@ enum PhotoLoader {
             decodeOptions[kCGImageSourceSubsampleFactor] = 2
         }
 
-        guard let decoded = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary),
-              !isCancelled() else {
+        var decoded = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary)
+        if decoded == nil, !isCancelled() {
+            decodeOptions.removeValue(forKey: kCGImageSourceDecodeRequest)
+            decoded = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary)
+        }
+        // If ImageIO subsampling skipped applying an embedded HDR gain map,
+        // retry at full decode resolution so HDR headroom is preserved.
+        if preferHDR,
+           decodeOptions[kCGImageSourceSubsampleFactor] != nil,
+           let candidate = decoded,
+           !isHDRImage(candidate),
+           !isCancelled(),
+           sourceHasHDRGainMap(source) {
+            decodeOptions.removeValue(forKey: kCGImageSourceSubsampleFactor)
+            if let fullHDR = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary) {
+                decoded = fullHDR
+            }
+        }
+        guard let decoded, !isCancelled() else {
             return nil
         }
 
+        let useHDRPipeline = preferHDR && isHDRImage(decoded)
+        let bytesPerPixel = useHDRPipeline ? 8 : 4
         let opaque = isOpaque(decoded)
-        let colorSpace: CGColorSpace
-        if let sourceSpace = decoded.colorSpace,
-           sourceSpace.model == .rgb,
-           sourceSpace.supportsOutput {
-            colorSpace = sourceSpace
-        } else {
-            colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        }
+        var activeColorSpace = resolvedColorSpace(for: decoded, useHDR: useHDRPipeline)
+        var format = makeVImageFormat(colorSpace: activeColorSpace, opaque: opaque, useHDR: useHDRPipeline)
 
-        let alphaInfo: CGImageAlphaInfo = opaque ? .noneSkipFirst : .premultipliedFirst
-        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | alphaInfo.rawValue)
-        var format = vImage_CGImageFormat(
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            colorSpace: Unmanaged.passUnretained(colorSpace),
-            bitmapInfo: bitmapInfo,
-            version: 0,
-            decode: nil,
-            renderingIntent: .defaultIntent
-        )
-
-        guard var current = MappedBitmapBuffer(width: decoded.width, height: decoded.height) else {
+        guard var current = MappedBitmapBuffer(
+            width: decoded.width,
+            height: decoded.height,
+            bytesPerPixel: bytesPerPixel
+        ) else {
             return nil
         }
         var ownsCurrent = true
@@ -972,25 +1048,13 @@ enum PhotoLoader {
             if ownsCurrent { current.deallocate() }
         }
 
-        var initError = vImageBuffer_InitWithCGImage(
-            &current.buffer,
-            &format,
-            nil,
-            decoded,
-            vImage_Flags(kvImageNoAllocate)
-        )
-        if initError != kvImageNoError,
-           let fallbackSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB() as CGColorSpace? {
-            format.colorSpace = Unmanaged.passUnretained(fallbackSpace)
-            initError = vImageBuffer_InitWithCGImage(
-                &current.buffer,
-                &format,
-                nil,
-                decoded,
-                vImage_Flags(kvImageNoAllocate)
-            )
-        }
-        guard initError == kvImageNoError, !isCancelled() else { return nil }
+        guard populateMappedBuffer(
+            from: decoded,
+            into: &current,
+            format: &format,
+            activeColorSpace: &activeColorSpace,
+            useHDR: useHDRPipeline
+        ), !isCancelled() else { return nil }
 
         // Scale down to fit maxPixelSize while preserving aspect ratio.
         let srcWidth = Int(current.buffer.width)
@@ -1000,16 +1064,29 @@ enum PhotoLoader {
             let scale = Double(maxPixelSize) / Double(srcLongest)
             let dstWidth = max(1, Int((Double(srcWidth) * scale).rounded()))
             let dstHeight = max(1, Int((Double(srcHeight) * scale).rounded()))
-            guard var scaled = MappedBitmapBuffer(width: dstWidth, height: dstHeight) else {
+            guard var scaled = MappedBitmapBuffer(
+                width: dstWidth,
+                height: dstHeight,
+                bytesPerPixel: bytesPerPixel
+            ) else {
                 return nil
             }
             let scaleFlags = vImage_Flags(kvImageHighQualityResampling)
-            let tempBytes = vImageScale_ARGB8888(
-                &current.buffer,
-                &scaled.buffer,
-                nil,
-                scaleFlags | vImage_Flags(kvImageGetTempBufferSize)
-            )
+            let tempBytes: Int = if useHDRPipeline {
+                vImageScale_ARGB16F(
+                    &current.buffer,
+                    &scaled.buffer,
+                    nil,
+                    scaleFlags | vImage_Flags(kvImageGetTempBufferSize)
+                )
+            } else {
+                vImageScale_ARGB8888(
+                    &current.buffer,
+                    &scaled.buffer,
+                    nil,
+                    scaleFlags | vImage_Flags(kvImageGetTempBufferSize)
+                )
+            }
             var tempPtr: UnsafeMutableRawPointer?
             if tempBytes > 0 {
                 let mapped = mmap(nil, tempBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
@@ -1022,12 +1099,21 @@ enum PhotoLoader {
                     munmap(tempPtr, tempBytes)
                 }
             }
-            let scaleErr = vImageScale_ARGB8888(
-                &current.buffer,
-                &scaled.buffer,
-                tempPtr,
-                scaleFlags
-            )
+            let scaleErr: vImage_Error = if useHDRPipeline {
+                vImageScale_ARGB16F(
+                    &current.buffer,
+                    &scaled.buffer,
+                    tempPtr,
+                    scaleFlags
+                )
+            } else {
+                vImageScale_ARGB8888(
+                    &current.buffer,
+                    &scaled.buffer,
+                    tempPtr,
+                    scaleFlags
+                )
+            }
             current.deallocate()
             current = scaled
             guard scaleErr == kvImageNoError else { return nil }
@@ -1037,34 +1123,389 @@ enum PhotoLoader {
 
         // Apply EXIF orientation (2...8) losslessly in vImage.
         if (2...8).contains(orientation) {
-            guard let oriented = applyEXIFOrientation(orientation, to: current.buffer) else {
-                return nil
+            let oriented: MappedBitmapBuffer? = if useHDRPipeline {
+                applyEXIFOrientation16F(orientation, to: current.buffer)
+            } else {
+                applyEXIFOrientation(orientation, to: current.buffer)
             }
+            guard let oriented else { return nil }
             current.deallocate()
             current = oriented
         }
 
         guard !isCancelled(), current.buffer.data != nil else { return nil }
 
+        if useHDRPipeline {
+            return makeMappedHDRCGImage(
+                buffer: current,
+                ownsBuffer: &ownsCurrent,
+                colorSpace: activeColorSpace,
+                bitmapInfo: format.bitmapInfo,
+                source: decoded
+            )
+        }
+
         let byteCount = current.byteCount
         var error = kvImageNoError
-        guard let cgImage = vImageCreateCGImageFromBuffer(
-            &current.buffer,
-            &format,
-            { userData, data in
-                if let data {
-                    munmap(data, Int(bitPattern: userData))
-                }
-            },
-            UnsafeMutableRawPointer(bitPattern: byteCount),
-            vImage_Flags(kvImageNoAllocate),
-            &error
-        )?.takeRetainedValue(), error == kvImageNoError else {
+        guard let cgImage = withExtendedLifetime(activeColorSpace, {
+            vImageCreateCGImageFromBuffer(
+                &current.buffer,
+                &format,
+                { userData, data in
+                    if let data {
+                        munmap(data, Int(bitPattern: userData))
+                    }
+                },
+                UnsafeMutableRawPointer(bitPattern: byteCount),
+                vImage_Flags(kvImageNoAllocate),
+                &error
+            )?.takeRetainedValue()
+        }), error == kvImageNoError else {
             return nil
         }
         // Ownership of `current.buffer.data` now belongs to `cgImage` (which `munmap`s on dealloc).
         ownsCurrent = false
         return cgImage
+    }
+
+    /// Copies pixels from `decoded` into the caller-owned `mmap` buffer.
+    /// Uses `vImageBuffer_InitWithCGImage` on supported formats and falls back to
+    /// direct `CGContext` rendering into the `mmap` buffer for packed 10-bit HDR
+    /// pixel formats (such as `kCGImagePixelFormatRGB101010` from Ultra HDR JPEGs)
+    /// that `vImageBuffer_InitWithCGImage` rejects with `kvImageInvalidImageFormat`.
+    private static func populateMappedBuffer(
+        from decoded: CGImage,
+        into target: inout MappedBitmapBuffer,
+        format: inout vImage_CGImageFormat,
+        activeColorSpace: inout CGColorSpace,
+        useHDR: Bool
+    ) -> Bool {
+        let initError = vImageBuffer_InitWithCGImage(
+            &target.buffer,
+            &format,
+            nil,
+            decoded,
+            vImage_Flags(kvImageNoAllocate)
+        )
+        if initError == kvImageNoError {
+            return true
+        }
+
+        if drawIntoMappedBuffer(
+            decoded,
+            into: &target,
+            format: &format,
+            activeColorSpace: &activeColorSpace,
+            useHDR: useHDR
+        ) {
+            return true
+        }
+
+        if let fallbackSpace = fallbackColorSpace(useHDR: useHDR) {
+            activeColorSpace = fallbackSpace
+            format.colorSpace = Unmanaged.passUnretained(activeColorSpace)
+            if vImageBuffer_InitWithCGImage(
+                &target.buffer,
+                &format,
+                nil,
+                decoded,
+                vImage_Flags(kvImageNoAllocate)
+            ) == kvImageNoError {
+                return true
+            }
+            return drawIntoMappedBuffer(
+                decoded,
+                into: &target,
+                format: &format,
+                activeColorSpace: &activeColorSpace,
+                useHDR: useHDR
+            )
+        }
+        return false
+    }
+
+    private static func drawIntoMappedBuffer(
+        _ decoded: CGImage,
+        into target: inout MappedBitmapBuffer,
+        format: inout vImage_CGImageFormat,
+        activeColorSpace: inout CGColorSpace,
+        useHDR: Bool
+    ) -> Bool {
+        guard let ptr = target.buffer.data else { return false }
+        let width = Int(target.buffer.width)
+        let height = Int(target.buffer.height)
+        let bpc = Int(format.bitsPerComponent)
+        let rowBytes = target.buffer.rowBytes
+
+        var candidateSpaces: [CGColorSpace] = [activeColorSpace]
+        if let fallback = fallbackColorSpace(useHDR: useHDR), fallback != activeColorSpace {
+            candidateSpaces.append(fallback)
+        }
+        var candidateBitmapInfos: [CGBitmapInfo] = [format.bitmapInfo]
+        if useHDR {
+            let premul = CGBitmapInfo(
+                rawValue: CGBitmapInfo.floatComponents.rawValue
+                    | CGBitmapInfo.byteOrder16Little.rawValue
+                    | CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+            if premul != format.bitmapInfo {
+                candidateBitmapInfos.append(premul)
+            }
+        }
+
+        for space in candidateSpaces {
+            for bitmapInfo in candidateBitmapInfos {
+                if let context = CGContext(
+                    data: ptr,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: bpc,
+                    bytesPerRow: rowBytes,
+                    space: space,
+                    bitmapInfo: bitmapInfo.rawValue
+                ) {
+                    context.interpolationQuality = .none
+                    context.setBlendMode(.copy)
+                    context.draw(decoded, in: CGRect(x: 0, y: 0, width: width, height: height))
+                    activeColorSpace = space
+                    format.colorSpace = Unmanaged.passUnretained(activeColorSpace)
+                    format.bitmapInfo = bitmapInfo
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func sourceHasHDRGainMap(_ source: CGImageSource) -> Bool {
+        if CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil {
+            return true
+        }
+        if #available(macOS 15.0, *),
+           CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil {
+            return true
+        }
+        return false
+    }
+
+    /// Wraps an `mmap`-backed 16-bit half-float `MappedBitmapBuffer` directly in a
+    /// `CGImage` via `CGDataProvider`. Unlike `vImageCreateCGImageFromBuffer` (which
+    /// strips `kCGBitmapFloatComponents` for 16F formats), direct `CGImage` creation
+    /// preserves half-float extended-range pixels, HDR headroom, and zero-copy `munmap`.
+    private static func makeMappedHDRCGImage(
+        buffer: MappedBitmapBuffer,
+        ownsBuffer: inout Bool,
+        colorSpace: CGColorSpace,
+        bitmapInfo: CGBitmapInfo,
+        source: CGImage
+    ) -> CGImage? {
+        guard let ptr = buffer.buffer.data else { return nil }
+        let byteCount = buffer.byteCount
+        guard let provider = CGDataProvider(
+            dataInfo: UnsafeMutableRawPointer(bitPattern: byteCount),
+            data: ptr,
+            size: byteCount,
+            releaseData: { info, data, _ in
+                munmap(UnsafeMutableRawPointer(mutating: data), Int(bitPattern: info))
+            }
+        ) else {
+            return nil
+        }
+        // Ownership of `ptr` now belongs to `provider` (which `munmap`s on dealloc).
+        ownsBuffer = false
+
+        let width = Int(buffer.buffer.width)
+        let height = Int(buffer.buffer.height)
+        let rowBytes = buffer.buffer.rowBytes
+
+        let built: CGImage?
+        if #available(macOS 15.0, *) {
+            let sourceHeadroom = source.contentHeadroom
+            let initialHeadroom: Float
+            if sourceHeadroom >= 1.0 {
+                initialHeadroom = sourceHeadroom
+            } else if CGColorSpaceUsesITUR_2100TF(colorSpace) {
+                initialHeadroom = Self.defaultITUR2100Headroom
+            } else {
+                initialHeadroom = 0.0
+            }
+            built = CGImage(
+                headroom: initialHeadroom,
+                width: width,
+                height: height,
+                bitsPerComponent: 16,
+                bitsPerPixel: 64,
+                bytesPerRow: rowBytes,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+        } else {
+            built = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 16,
+                bitsPerPixel: 64,
+                bytesPerRow: rowBytes,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+        }
+
+        guard var result = built else { return nil }
+        if #available(macOS 26.0, *) {
+            if result.contentHeadroom == 0.0 {
+                if let tagged = result.copyWithCalculatedHDRStats() {
+                    result = tagged
+                }
+            } else {
+                let avll = source.contentAverageLightLevel
+                if avll > 0, let tagged = result.copy(contentAverageLightLevel: avll) {
+                    result = tagged
+                }
+            }
+        }
+        return result
+    }
+
+    private static func resolvedColorSpace(for decoded: CGImage, useHDR: Bool) -> CGColorSpace {
+        if useHDR {
+            if let sourceSpace = decoded.colorSpace,
+               sourceSpace.model == .rgb,
+               sourceSpace.supportsOutput,
+               CGColorSpaceUsesExtendedRange(sourceSpace) {
+                return sourceSpace
+            }
+            if let sourceSpace = decoded.colorSpace,
+               CGColorSpaceUsesITUR_2100TF(sourceSpace),
+               let linear2020 = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020) {
+                return linear2020
+            }
+            return fallbackColorSpace(useHDR: true) ?? CGColorSpaceCreateDeviceRGB()
+        }
+        if let sourceSpace = decoded.colorSpace,
+           sourceSpace.model == .rgb,
+           sourceSpace.supportsOutput,
+           !CGColorSpaceUsesExtendedRange(sourceSpace),
+           !CGColorSpaceUsesITUR_2100TF(sourceSpace) {
+            return sourceSpace
+        }
+        return CGColorSpace(name: CGColorSpace.displayP3)
+            ?? CGColorSpace(name: CGColorSpace.sRGB)
+            ?? CGColorSpaceCreateDeviceRGB()
+    }
+
+    private static func makeVImageFormat(
+        colorSpace: CGColorSpace,
+        opaque: Bool,
+        useHDR: Bool
+    ) -> vImage_CGImageFormat {
+        if useHDR {
+            let alphaInfo: CGImageAlphaInfo = opaque ? .noneSkipLast : .premultipliedLast
+            let bitmapInfo = CGBitmapInfo(
+                rawValue: CGBitmapInfo.floatComponents.rawValue
+                    | CGBitmapInfo.byteOrder16Little.rawValue
+                    | alphaInfo.rawValue
+            )
+            return vImage_CGImageFormat(
+                bitsPerComponent: 16,
+                bitsPerPixel: 64,
+                colorSpace: Unmanaged.passUnretained(colorSpace),
+                bitmapInfo: bitmapInfo,
+                version: 0,
+                decode: nil,
+                renderingIntent: .defaultIntent
+            )
+        }
+        let alphaInfo: CGImageAlphaInfo = opaque ? .noneSkipFirst : .premultipliedFirst
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGBitmapInfo.byteOrder32Little.rawValue | alphaInfo.rawValue
+        )
+        return vImage_CGImageFormat(
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            colorSpace: Unmanaged.passUnretained(colorSpace),
+            bitmapInfo: bitmapInfo,
+            version: 0,
+            decode: nil,
+            renderingIntent: .defaultIntent
+        )
+    }
+
+    private static func fallbackColorSpace(useHDR: Bool) -> CGColorSpace? {
+        if useHDR {
+            return CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+                ?? CGColorSpace(name: CGColorSpace.extendedSRGB)
+                ?? CGColorSpaceCreateDeviceRGB()
+        }
+        return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    }
+
+    /// Transforms an ARGB16F buffer from raw EXIF orientation (2...8) into `.up`.
+    private static func applyEXIFOrientation16F(_ orientation: Int, to source: vImage_Buffer) -> MappedBitmapBuffer? {
+        var src = source
+        let w = Int(source.width)
+        let h = Int(source.height)
+        let swapsAxes = (5...8).contains(orientation)
+        guard var dst = MappedBitmapBuffer(
+            width: swapsAxes ? h : w,
+            height: swapsAxes ? w : h,
+            bytesPerPixel: 8
+        ) else {
+            return nil
+        }
+
+        var bg: [UInt16] = [0, 0, 0, 0]
+        var err = kvImageNoError
+
+        switch orientation {
+        case 2: // Flip horizontal
+            err = vImageHorizontalReflect_ARGB16F(&src, &dst.buffer, vImage_Flags(kvImageNoFlags))
+        case 3: // Rotate 180°
+            err = vImageRotate90_ARGB16F(&src, &dst.buffer, UInt8(kRotate180DegreesClockwise), &bg, vImage_Flags(kvImageNoFlags))
+        case 4: // Flip vertical
+            err = vImageVerticalReflect_ARGB16F(&src, &dst.buffer, vImage_Flags(kvImageNoFlags))
+        case 5: // Transpose: rotate 90° CW then flip horizontal
+            guard var mid = MappedBitmapBuffer(width: h, height: w, bytesPerPixel: 8) else {
+                dst.deallocate()
+                return nil
+            }
+            defer { mid.deallocate() }
+            err = vImageRotate90_ARGB16F(&src, &mid.buffer, UInt8(kRotate90DegreesClockwise), &bg, vImage_Flags(kvImageNoFlags))
+            if err == kvImageNoError {
+                err = vImageHorizontalReflect_ARGB16F(&mid.buffer, &dst.buffer, vImage_Flags(kvImageNoFlags))
+            }
+        case 6: // Rotate 90° CW
+            err = vImageRotate90_ARGB16F(&src, &dst.buffer, UInt8(kRotate90DegreesClockwise), &bg, vImage_Flags(kvImageNoFlags))
+        case 7: // Transverse: rotate 90° CCW then flip horizontal
+            guard var mid = MappedBitmapBuffer(width: h, height: w, bytesPerPixel: 8) else {
+                dst.deallocate()
+                return nil
+            }
+            defer { mid.deallocate() }
+            err = vImageRotate90_ARGB16F(&src, &mid.buffer, UInt8(kRotate90DegreesCounterClockwise), &bg, vImage_Flags(kvImageNoFlags))
+            if err == kvImageNoError {
+                err = vImageHorizontalReflect_ARGB16F(&mid.buffer, &dst.buffer, vImage_Flags(kvImageNoFlags))
+            }
+        case 8: // Rotate 90° CCW
+            err = vImageRotate90_ARGB16F(&src, &dst.buffer, UInt8(kRotate90DegreesCounterClockwise), &bg, vImage_Flags(kvImageNoFlags))
+        default:
+            dst.deallocate()
+            return nil
+        }
+
+        guard err == kvImageNoError else {
+            dst.deallocate()
+            return nil
+        }
+        return dst
     }
 
     /// Transforms an ARGB8888 buffer from raw EXIF orientation (2...8) into `.up`.
@@ -1126,32 +1567,21 @@ enum PhotoLoader {
     }
 
     /// Materializes an uncached `CGImage` into an app-owned `mmap`/`munmap`-backed
-    /// BGRA8888 `CGImage` so ImageIO's `DefaultPurgeableMallocZone` and CoreGraphics's
-    /// RIP cache never retain decoded bitmaps after Photonic clears its caches.
-    static func materializeMappedBitmap(_ decoded: CGImage) -> CGImage? {
+    /// `CGImage` (BGRA8888 for SDR, RGBA16F for HDR) so ImageIO's
+    /// `DefaultPurgeableMallocZone` and CoreGraphics's RIP cache never retain
+    /// decoded bitmaps after Photonic clears its caches.
+    static func materializeMappedBitmap(_ decoded: CGImage, preserveHDR: Bool = false) -> CGImage? {
+        let useHDRPipeline = preserveHDR && isHDRImage(decoded)
+        let bytesPerPixel = useHDRPipeline ? 8 : 4
         let opaque = isOpaque(decoded)
-        let colorSpace: CGColorSpace
-        if let sourceSpace = decoded.colorSpace,
-           sourceSpace.model == .rgb,
-           sourceSpace.supportsOutput {
-            colorSpace = sourceSpace
-        } else {
-            colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        }
+        var activeColorSpace = resolvedColorSpace(for: decoded, useHDR: useHDRPipeline)
+        var format = makeVImageFormat(colorSpace: activeColorSpace, opaque: opaque, useHDR: useHDRPipeline)
 
-        let alphaInfo: CGImageAlphaInfo = opaque ? .noneSkipFirst : .premultipliedFirst
-        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | alphaInfo.rawValue)
-        var format = vImage_CGImageFormat(
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            colorSpace: Unmanaged.passUnretained(colorSpace),
-            bitmapInfo: bitmapInfo,
-            version: 0,
-            decode: nil,
-            renderingIntent: .defaultIntent
-        )
-
-        guard var current = MappedBitmapBuffer(width: decoded.width, height: decoded.height) else {
+        guard var current = MappedBitmapBuffer(
+            width: decoded.width,
+            height: decoded.height,
+            bytesPerPixel: bytesPerPixel
+        ) else {
             return nil
         }
         var ownsCurrent = true
@@ -1159,40 +1589,40 @@ enum PhotoLoader {
             if ownsCurrent { current.deallocate() }
         }
 
-        var initError = vImageBuffer_InitWithCGImage(
-            &current.buffer,
-            &format,
-            nil,
-            decoded,
-            vImage_Flags(kvImageNoAllocate)
-        )
-        if initError != kvImageNoError,
-           let fallbackSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB() as CGColorSpace? {
-            format.colorSpace = Unmanaged.passUnretained(fallbackSpace)
-            initError = vImageBuffer_InitWithCGImage(
-                &current.buffer,
-                &format,
-                nil,
-                decoded,
-                vImage_Flags(kvImageNoAllocate)
+        guard populateMappedBuffer(
+            from: decoded,
+            into: &current,
+            format: &format,
+            activeColorSpace: &activeColorSpace,
+            useHDR: useHDRPipeline
+        ), current.buffer.data != nil else { return nil }
+
+        if useHDRPipeline {
+            return makeMappedHDRCGImage(
+                buffer: current,
+                ownsBuffer: &ownsCurrent,
+                colorSpace: activeColorSpace,
+                bitmapInfo: format.bitmapInfo,
+                source: decoded
             )
         }
-        guard initError == kvImageNoError, current.buffer.data != nil else { return nil }
 
         let byteCount = current.byteCount
         var error = kvImageNoError
-        guard let cgImage = vImageCreateCGImageFromBuffer(
-            &current.buffer,
-            &format,
-            { userData, data in
-                if let data {
-                    munmap(data, Int(bitPattern: userData))
-                }
-            },
-            UnsafeMutableRawPointer(bitPattern: byteCount),
-            vImage_Flags(kvImageNoAllocate),
-            &error
-        )?.takeRetainedValue(), error == kvImageNoError else {
+        guard let cgImage = withExtendedLifetime(activeColorSpace, {
+            vImageCreateCGImageFromBuffer(
+                &current.buffer,
+                &format,
+                { userData, data in
+                    if let data {
+                        munmap(data, Int(bitPattern: userData))
+                    }
+                },
+                UnsafeMutableRawPointer(bitPattern: byteCount),
+                vImage_Flags(kvImageNoAllocate),
+                &error
+            )?.takeRetainedValue()
+        }), error == kvImageNoError else {
             return nil
         }
         ownsCurrent = false

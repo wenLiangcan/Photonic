@@ -2,16 +2,24 @@ import SwiftUI
 
 struct CacheSettingsView: View {
     let cache: NetworkThumbnailDiskCache
+    @ObservedObject var hdrSettings: HDRDisplaySettings
     let dismiss: () -> Void
 
+    @State private var hdrEnabled: Bool
     @State private var limitText: String
     @State private var usage: Int
     @State private var isClearing = false
     @State private var didClear = false
 
-    init(cache: NetworkThumbnailDiskCache, dismiss: @escaping () -> Void) {
+    init(
+        cache: NetworkThumbnailDiskCache,
+        hdrSettings: HDRDisplaySettings = .shared,
+        dismiss: @escaping () -> Void
+    ) {
         self.cache = cache
+        self.hdrSettings = hdrSettings
         self.dismiss = dismiss
+        _hdrEnabled = State(initialValue: hdrSettings.isPreferredEnabled)
         _limitText = State(initialValue: String(cache.limitMiB))
         _usage = State(initialValue: cache.diskUsage)
     }
@@ -24,6 +32,20 @@ struct CacheSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Display")
+                    .font(.headline)
+                Toggle("Enable HDR display", isOn: $hdrEnabled)
+                Text(hdrSettings.isDisplayReportingHDR
+                     ? "Display HDR photos with extended brightness on supported displays."
+                     : "Display HDR photos with extended brightness when supported by the display. macOS currently reports standard dynamic range; if your display supports HDR, make sure HDR is enabled in System Settings ▸ Displays.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
             Text("Network photo cache")
                 .font(.headline)
             Text("Photonic saves waterfall thumbnails and layouts on this Mac for faster browsing.")
@@ -77,6 +99,7 @@ struct CacheSettingsView: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
                     guard let limit else { return }
+                    hdrSettings.setPreferredEnabled(hdrEnabled)
                     cache.setLimitMiB(limit)
                     dismiss()
                 }

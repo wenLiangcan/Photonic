@@ -48,6 +48,9 @@
                 <string>tiff</string>
                 <string>bmp</string>
                 <string>webp</string>
+                <string>avif</string>
+                <string>jxl</string>
+                <string>exr</string>
             </array>
             <key>LSHandlerRank</key>
             <string>Alternate</string>

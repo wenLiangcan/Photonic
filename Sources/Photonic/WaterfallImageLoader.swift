@@ -12,10 +12,15 @@ actor WaterfallImageLoader {
 
     private let headerReaders = (0..<4).map { _ in NetworkPreviewReader() }
     private let suppliedDiskCache: NetworkThumbnailDiskCache?
+    private let preferHDRProvider: @Sendable () -> Bool
     private nonisolated var diskCache: NetworkThumbnailDiskCache { suppliedDiskCache ?? .shared }
 
-    init(diskCache: NetworkThumbnailDiskCache? = nil) {
+    init(
+        diskCache: NetworkThumbnailDiskCache? = nil,
+        preferHDR: @escaping @Sendable () -> Bool = { HDRDisplaySettings.isSharedEffectivelyEnabled }
+    ) {
         suppliedDiskCache = diskCache
+        preferHDRProvider = preferHDR
     }
 
     nonisolated var memoryUsageBytes: Int {
@@ -97,13 +102,15 @@ actor WaterfallImageLoader {
 
     nonisolated func thumbnail(for item: ViewerItem, maxPixelSize: Int) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
+        let preferHDR = preferHDRProvider()
         let size = Self.thumbnailPixelSize(maxPixelSize)
         let key = "\(item.thumbnailKey)#\(size)"
         if let cached = thumbnailCache.image(for: key) { return cached }
 
         // Equal requests use the same serial decoder, so concurrent misses decode once.
         let index = Int(key.hashValue.magnitude % UInt(decoders.count))
-        return await decoders[index].thumbnail(for: item.url, size: size, key: key, cache: thumbnailCache,
+        return await decoders[index].thumbnail(for: item.url, size: size, key: key,
+                                               preferHDR: preferHDR, cache: thumbnailCache,
                                                diskCache: item.thumbnailVersion == nil ? nil : diskCache)
     }
 
@@ -191,7 +198,7 @@ private final class ThumbnailCache: @unchecked Sendable {
 }
 
 private actor ThumbnailDecoder {
-    func thumbnail(for url: URL, size: Int, key: String, cache: ThumbnailCache,
+    func thumbnail(for url: URL, size: Int, key: String, preferHDR: Bool, cache: ThumbnailCache,
                    diskCache: NetworkThumbnailDiskCache?) -> CGImage? {
         let generation = cache.currentGeneration
         guard !Task.isCancelled else { return nil }
@@ -201,14 +208,16 @@ private actor ThumbnailDecoder {
             cache.insert(saved, for: key, ifGeneration: generation)
             return saved
         }
-        guard let image = Self.makeThumbnail(from: url, maxPixelSize: size) else { return nil }
+        guard let image = Self.makeThumbnail(from: url, maxPixelSize: size, preferHDR: preferHDR) else { return nil }
         guard !Task.isCancelled else { return nil }
         cache.insert(image, for: key, ifGeneration: generation)
-        diskCache?.insert(image, for: key)
+        if !PhotoLoader.isHDRImage(image) {
+            diskCache?.insert(image, for: key)
+        }
         return image
     }
 
-    private static func makeThumbnail(from url: URL, maxPixelSize: Int) -> CGImage? {
+    private static func makeThumbnail(from url: URL, maxPixelSize: Int, preferHDR: Bool) -> CGImage? {
         autoreleasepool {
             guard !Task.isCancelled,
                   let source = CGImageSourceCreateWithURL(url as CFURL, [
@@ -227,6 +236,7 @@ private actor ThumbnailDecoder {
                     rawHeight: height,
                     orientation: orientation,
                     maxPixelSize: targetMax,
+                    preferHDR: preferHDR,
                     isCancelled: { Task.isCancelled }
                 ) {
                     return image
@@ -237,7 +247,8 @@ private actor ThumbnailDecoder {
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                kCGImageSourceShouldCacheImmediately: true
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceDecodeRequest: preferHDR ? kCGImageSourceDecodeToHDR : kCGImageSourceDecodeToSDR
             ]
             guard !Task.isCancelled else { return nil }
             return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)

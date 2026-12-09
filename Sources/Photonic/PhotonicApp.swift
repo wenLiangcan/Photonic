@@ -27,6 +27,7 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        HDRDisplaySettings.shared.refreshDisplayHDRStatus()
         installMainMenu()
         if windows.isEmpty { showViewerWindow() }
         installInputMonitor()
@@ -73,7 +74,8 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func showSettings() {
         guard let window = viewerWindow, window.attachedSheet == nil else { return }
-        let settings = CacheSettingsView(cache: .shared) { [weak window] in
+        HDRDisplaySettings.shared.refreshDisplayHDRStatus()
+        let settings = CacheSettingsView(cache: .shared, hdrSettings: .shared) { [weak window] in
             if let window, let sheet = window.attachedSheet { window.endSheet(sheet) }
         }
         let panel = NSPanel(contentViewController: NSHostingController(rootView: settings))

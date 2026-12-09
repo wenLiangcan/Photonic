@@ -172,7 +172,7 @@ final class ViewerStore: ObservableObject {
     private var slideshowTask: Task<Void, Never>?
     private var openPanel: NSOpenPanel?
     private let supportedExtensions: Set<String> = [
-        "jpg", "jpeg", "png", "heic", "heif", "hif", "gif", "tif", "tiff", "bmp", "webp"
+        "jpg", "jpeg", "png", "heic", "heif", "hif", "gif", "tif", "tiff", "bmp", "webp", "avif", "jxl", "exr"
     ]
 
     init(

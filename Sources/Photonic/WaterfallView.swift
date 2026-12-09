@@ -5,6 +5,7 @@ struct WaterfallView: View {
     let isSizeAdjustmentActive: Bool
 
     @EnvironmentObject private var viewer: ViewerStore
+    @ObservedObject private var hdrSettings = HDRDisplaySettings.shared
     @Environment(\.displayScale) private var displayScale
     @State private var aspectRatios: [String: CGFloat] = [:]
     @State private var scrollActivity = WaterfallScrollActivity()
@@ -20,7 +21,9 @@ struct WaterfallView: View {
             let pixels = WaterfallImageLoader.thumbnailPixelSize(Int(ceil(layout.itemWidth * displayScale)))
             WaterfallCanvas(layout: layout, viewer: viewer, selectionIndex: viewer.currentIndex,
                             pixelSize: pixels,
-                            loadingEnabled: !isSizeAdjustmentActive && !isResizing, activity: scrollActivity)
+                            loadingEnabled: !isSizeAdjustmentActive && !isResizing, activity: scrollActivity,
+                            hdrEnabled: hdrSettings.isEffectivelyEnabled,
+                            hdrRevision: hdrSettings.revision)
                 .onChange(of: geometry.size) { _, _ in deferThumbnailLoading() }
                 .onChange(of: pixels) { _, _ in
                     if !isSizeAdjustmentActive { deferThumbnailLoading() }

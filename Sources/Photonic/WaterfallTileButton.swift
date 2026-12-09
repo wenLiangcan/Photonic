@@ -24,6 +24,9 @@ final class WaterfallTileButton: NSButton {
     private var scrolling = false
     private var selected = false
     private var hovering = false
+    private var hdrEnabled = false
+    private var hdrRevision: UInt64 = 0
+    private var displayedImage: CGImage?
     private var previewTask: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
     private var needsDetail = false
@@ -132,14 +135,19 @@ final class WaterfallTileButton: NSButton {
     }
 
     func configure(item: ViewerItem, viewer: ViewerStore, selected: Bool, size: Int,
-                   enabled: Bool, inViewport: Bool, scrolling: Bool) {
+                   enabled: Bool, inViewport: Bool, scrolling: Bool,
+                   hdrEnabled: Bool = false, hdrRevision: UInt64 = 0) {
         self.viewer = viewer
         let changed = self.item != item
-        let reload = changed || pixelSize != size || loadingEnabled != enabled
+        let hdrChanged = self.hdrRevision != hdrRevision
+        let hdrFlagChanged = self.hdrEnabled != hdrEnabled
+        let reload = changed || pixelSize != size || loadingEnabled != enabled || hdrChanged
         let restyle = self.selected != selected || self.scrolling != scrolling || changed
         self.selected = selected
         self.scrolling = scrolling
         self.inViewport = inViewport
+        self.hdrEnabled = hdrEnabled
+        self.hdrRevision = hdrRevision
         if changed {
             self.item = item
             let name = item.fileName
@@ -147,6 +155,8 @@ final class WaterfallTileButton: NSButton {
             toolTip = name
             setAccessibilityLabel(name)
             show(nil)
+        } else if hdrFlagChanged {
+            updateLayerDynamicRange(for: displayedImage)
         }
         if isHidden { isHidden = false }
         if restyle { updateAppearance() }
@@ -194,11 +204,25 @@ final class WaterfallTileButton: NSButton {
     }
 
     private func show(_ image: CGImage?) {
+        displayedImage = image
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        updateLayerDynamicRange(for: image)
         face.contents = image
         placeholder.isHidden = image != nil
         CATransaction.commit()
+    }
+
+    private func updateLayerDynamicRange(for image: CGImage?) {
+        let allowHDR = hdrEnabled && image.map(PhotoLoader.isHDRImage) == true
+        if #available(macOS 26.0, *) {
+            face.preferredDynamicRange = allowHDR ? .constrainedHigh : .standard
+        } else {
+            if #available(macOS 15.0, *) {
+                face.toneMapMode = allowHDR ? .ifSupported : .automatic
+            }
+            face.wantsExtendedDynamicRangeContent = allowHDR
+        }
     }
 
     private func cancelLoads() {

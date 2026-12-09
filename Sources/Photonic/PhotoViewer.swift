@@ -185,6 +185,7 @@ final class ControlVisibilityController: ObservableObject {
 
 struct PhotoViewer: View {
     @EnvironmentObject private var viewer: ViewerStore
+    @ObservedObject private var hdrSettings = HDRDisplaySettings.shared
     @StateObject private var controlVisibility = ControlVisibilityController()
     @State private var isWaterfallSizeAdjusting = false
     @State private var isInspectorVisible = false
@@ -444,12 +445,13 @@ struct PhotoViewer: View {
         side: ComparisonSide,
         rotationDegrees: Double
     ) -> some View {
-        let comparisonPhoto = ImageCache.shared.image(for: item.url).map {
-            DecodedPhoto.nsImage($0, bitmapBytes: 0)
-        }
+        let comparisonDetail = ImageCache.shared.comparisonPhoto(for: item.url)
         return ImageCanvas(
             item: item,
-            photo: comparisonPhoto,
+            photo: comparisonDetail?.photo,
+            nativePixelSize: comparisonDetail?.nativePixelSize,
+            isOpaque: comparisonDetail?.isOpaque ?? false,
+            allowedDynamicRange: hdrSettings.isEffectivelyEnabled ? .high : .standard,
             rotationDegrees: rotationDegrees,
             zoomCommand: viewer.zoomCommand,
             onSingleClick: {
@@ -852,6 +854,7 @@ struct ImageCanvas: View {
     let photo: DecodedPhoto?
     var nativePixelSize: CGSize? = nil
     var isOpaque: Bool = false
+    var allowedDynamicRange: Image.DynamicRange = .standard
     let rotationDegrees: Double
     let zoomCommand: ZoomCommand?
     var onSingleClick: () -> Void = {}
@@ -897,6 +900,7 @@ struct ImageCanvas: View {
 
                         photoView(for: photo)
                             .resizable()
+                            .allowedDynamicRange(allowedDynamicRange)
                             .frame(width: displaySize.width, height: displaySize.height)
                             .rotationEffect(.degrees(rotationDegrees))
                             .scaleEffect(zoom)

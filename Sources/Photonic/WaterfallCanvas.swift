@@ -8,6 +8,8 @@ struct WaterfallCanvas: NSViewRepresentable {
     let pixelSize: Int
     let loadingEnabled: Bool
     let activity: WaterfallScrollActivity
+    var hdrEnabled: Bool = false
+    var hdrRevision: UInt64 = 0
 
     func makeNSView(context: Context) -> WaterfallScrollView { WaterfallScrollView() }
 
@@ -167,7 +169,8 @@ final class WaterfallScrollView: NSScrollView {
             if button.frame != frame { button.frame = frame }
             button.configure(item: tile.item, viewer: canvas.viewer, selected: tile.id == selection,
                              size: canvas.pixelSize, enabled: canvas.loadingEnabled,
-                             inViewport: sample.mayIntersect(tile.frame, height: bounds.height), scrolling: scrolling)
+                             inViewport: sample.mayIntersect(tile.frame, height: bounds.height), scrolling: scrolling,
+                             hdrEnabled: canvas.hdrEnabled, hdrRevision: canvas.hdrRevision)
         }
         while spareButtons.count > 16 { spareButtons.removeLast().removeFromSuperview() }
         CATransaction.commit()

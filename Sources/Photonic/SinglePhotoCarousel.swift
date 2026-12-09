@@ -18,6 +18,7 @@ struct SinglePhotoCarousel: View {
     let onSingleClick: () -> Void
 
     @EnvironmentObject private var viewer: ViewerStore
+    @ObservedObject private var hdrSettings = HDRDisplaySettings.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var state = SinglePhotoCarouselState()
     @State private var stripPosition: CGFloat = 0
@@ -87,6 +88,14 @@ struct SinglePhotoCarousel: View {
         }
         .onChange(of: navigationKey, initial: true) { _, _ in
             handleNavigationChange()
+        }
+        .onChange(of: hdrSettings.revision) { _, _ in
+            let prefetchURLs = SinglePhotoCarouselState.prefetchURLs(
+                items: viewer.items,
+                currentIndex: viewer.currentIndex,
+                direction: transition?.direction
+            )
+            ImageCache.shared.prefetchPreviews(for: prefetchURLs)
         }
         .onChange(of: swipeController.dragPages) { _, newDragPages in
             guard !reduceMotion, swipeController.isDragging else { return }
@@ -234,9 +243,15 @@ private struct CarouselStripTransform: GeometryEffect {
 }
 
 private struct CarouselPhoto: View {
+    private struct PreviewTaskKey: Equatable {
+        let url: URL
+        let hdrRevision: UInt64
+    }
+
     private struct DetailTaskKey: Equatable {
         let selected: Bool
         let requiredPixelSize: Int
+        let hdrRevision: UInt64
     }
 
     let item: ViewerItem
@@ -246,37 +261,51 @@ private struct CarouselPhoto: View {
     let zoomCommand: ZoomCommand?
     let onSingleClick: () -> Void
 
+    @ObservedObject private var hdrSettings = HDRDisplaySettings.shared
     @State private var preview: CachedPhotoPreview?
+    @State private var previewHDRRevision: UInt64?
     @State private var detail: CachedDetailPhoto?
+    @State private var detailHDRRevision: UInt64?
     @State private var requiredPixelSize = ImageCache.previewMaxPixelSize
     @State private var failed = false
     @State private var showLoadingIndicator = false
     @State private var lastRotation = 0.0
     @State private var offscreenResetCommand: ZoomCommand?
 
-    private var resolvedPreview: CachedPhotoPreview? {
-        preview ?? ImageCache.shared.cachedPreview(for: item.url)
+    private var currentPreview: CachedPhotoPreview? {
+        if let preview, previewHDRRevision == hdrSettings.revision {
+            return preview
+        }
+        return ImageCache.shared.cachedPreview(for: item.url)
     }
 
-    private var resolvedDetail: CachedDetailPhoto? {
-        detail ?? ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: requiredPixelSize)
+    private var currentDetail: CachedDetailPhoto? {
+        if let detail, detailHDRRevision == hdrSettings.revision {
+            return detail
+        }
+        return ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: requiredPixelSize)
     }
 
     private var displayedPhoto: DecodedPhoto? {
+        if let detail, detailHDRRevision == hdrSettings.revision { return detail.photo }
+        if let currentPreview { return currentPreview.photo }
+        if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url) { return cachedDetail.photo }
+        // Retain the previous mode's bitmap while the new HDR/SDR decode finishes to avoid flashing.
         if let detail { return detail.photo }
-        if let resolvedPreview { return resolvedPreview.photo }
-        return ImageCache.shared.cachedDetailPhoto(for: item.url)?.photo
+        return preview?.photo
     }
 
     private var nativePixelSize: CGSize? {
         if let detail { return detail.nativePixelSize }
-        if let resolvedPreview { return resolvedPreview.nativePixelSize }
+        if let currentPreview { return currentPreview.nativePixelSize }
+        if let preview { return preview.nativePixelSize }
         return ImageCache.shared.cachedDetailPhoto(for: item.url)?.nativePixelSize
     }
 
     private var isOpaque: Bool {
         if let detail { return detail.isOpaque }
-        if let resolvedPreview { return resolvedPreview.isOpaque }
+        if let currentPreview { return currentPreview.isOpaque }
+        if let preview { return preview.isOpaque }
         if let cached = ImageCache.shared.cachedDetailPhoto(for: item.url) {
             return cached.isOpaque
         }
@@ -291,6 +320,7 @@ private struct CarouselPhoto: View {
                     photo: photo,
                     nativePixelSize: nativePixelSize,
                     isOpaque: isOpaque,
+                    allowedDynamicRange: hdrSettings.isEffectivelyEnabled ? .high : .standard,
                     rotationDegrees: selected ? rotation : lastRotation,
                     zoomCommand: selected ? zoomCommand : offscreenResetCommand,
                     onSingleClick: onSingleClick,
@@ -320,15 +350,18 @@ private struct CarouselPhoto: View {
                 showLoadingIndicator = false
             }
         }
-        .task(id: item.url) {
+        .task(id: PreviewTaskKey(url: item.url, hdrRevision: hdrSettings.revision)) {
+            let revision = hdrSettings.revision
             if let cached = ImageCache.shared.cachedPreview(for: item.url) {
                 preview = cached
+                previewHDRRevision = revision
                 failed = false
                 showLoadingIndicator = false
                 return
             }
             if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url) {
                 detail = cachedDetail
+                detailHDRRevision = revision
                 failed = false
                 showLoadingIndicator = false
                 return
@@ -341,11 +374,17 @@ private struct CarouselPhoto: View {
             guard !Task.isCancelled else { return }
             if let loaded {
                 preview = loaded
+                previewHDRRevision = revision
                 failed = false
                 showLoadingIndicator = false
             }
         }
-        .task(id: DetailTaskKey(selected: selected, requiredPixelSize: requiredPixelSize)) {
+        .task(id: DetailTaskKey(
+            selected: selected,
+            requiredPixelSize: requiredPixelSize,
+            hdrRevision: hdrSettings.revision
+        )) {
+            let revision = hdrSettings.revision
             if selected {
                 ImageCache.shared.prioritizePreview(for: item.url)
                 if displayedPhoto == nil {
@@ -364,15 +403,17 @@ private struct CarouselPhoto: View {
                     showLoadingIndicator = false
                 }
 
-                if resolvedPreview == nil && detail == nil {
+                if currentPreview == nil && currentDetail == nil {
                     if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: requiredPixelSize) {
                         detail = cachedDetail
+                        detailHDRRevision = revision
                         failed = false
                         return
                     }
                     if let loadedPreview = await ImageCache.shared.loadPreview(for: item.url, priority: .high) {
                         guard !Task.isCancelled else { return }
                         preview = loadedPreview
+                        previewHDRRevision = revision
                         failed = false
                         indicatorTask.cancel()
                         showLoadingIndicator = false
@@ -385,17 +426,23 @@ private struct CarouselPhoto: View {
                 // needs sharper pixels than the slide preview, or for animated
                 // multi-frame images (GIF) or preview fallbacks.
                 let targetPixels = requiredPixelSize
-                if let currentDetail = detail, currentDetail.satisfies(maxPixelSize: targetPixels) {
+                if let activeDetail = currentDetail, activeDetail.satisfies(maxPixelSize: targetPixels) {
+                    detail = activeDetail
+                    detailHDRRevision = revision
                     failed = false
                     return
                 }
-                if let currentPreview = resolvedPreview, currentPreview.satisfies(maxPixelSize: targetPixels) {
+                if let activePreview = currentPreview, activePreview.satisfies(maxPixelSize: targetPixels) {
+                    if detailHDRRevision != revision {
+                        detail = nil
+                        detailHDRRevision = nil
+                    }
                     failed = false
                     return
                 }
 
                 let isZoomDemand = targetPixels >= 7168
-                if resolvedPreview != nil && isSliding && !isZoomDemand {
+                if currentPreview != nil && isSliding && !isZoomDemand {
                     // Wait for the 120Hz slide animation to settle before uploading
                     // the display-resolution bitmap.
                     try? await Task.sleep(for: .milliseconds(340))
@@ -404,6 +451,7 @@ private struct CarouselPhoto: View {
 
                 if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: targetPixels) {
                     detail = cachedDetail
+                    detailHDRRevision = revision
                     failed = false
                     return
                 }
@@ -412,8 +460,9 @@ private struct CarouselPhoto: View {
                 guard !Task.isCancelled else { return }
                 if let loaded {
                     detail = loaded
+                    detailHDRRevision = revision
                     failed = false
-                } else if resolvedPreview == nil {
+                } else if currentPreview == nil {
                     failed = true
                 }
             } else {
@@ -422,8 +471,9 @@ private struct CarouselPhoto: View {
                 // then release heavy detail bitmaps and reset zoom/rotation cleanly.
                 try? await Task.sleep(for: .milliseconds(380))
                 guard !Task.isCancelled else { return }
-                if resolvedPreview != nil {
+                if currentPreview != nil {
                     detail = nil
+                    detailHDRRevision = nil
                 }
                 lastRotation = 0
                 offscreenResetCommand = ZoomCommand(action: .reset)
