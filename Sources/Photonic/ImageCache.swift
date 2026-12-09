@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import CoreGraphics
 import Foundation
@@ -195,12 +196,48 @@ final class ImageCache {
 
     func clear() {
         cancelPrefetches()
+        cancelAllInFlightLoads()
         fullCache.removeAll()
         previewCache.removeAll()
     }
 
     func trimFullResolution() {
+        cancelInFlightFullLoads()
         fullCache.removeAll()
+    }
+
+    private func cancelAllInFlightLoads() {
+        let previewLoads = Array(inFlightPreviews.values)
+        inFlightPreviews.removeAll()
+        for load in previewLoads {
+            load.isFinished = true
+            load.operation?.cancel()
+            load.operation = nil
+            let waiters = load.waiters.values
+            load.waiters.removeAll()
+            for continuation in waiters {
+                continuation.resume(returning: nil)
+            }
+        }
+        selectedPreviewQueue.cancelAllOperations()
+        backgroundPreviewQueue.cancelAllOperations()
+        cancelInFlightFullLoads()
+    }
+
+    private func cancelInFlightFullLoads() {
+        let detailLoads = Array(inFlightFull.values)
+        inFlightFull.removeAll()
+        for load in detailLoads {
+            load.isFinished = true
+            load.operation?.cancel()
+            load.operation = nil
+            let waiters = load.waiters.values
+            load.waiters.removeAll()
+            for continuation in waiters {
+                continuation.resume(returning: nil)
+            }
+        }
+        fullQueue.cancelAllOperations()
     }
 
     func handleMemoryPressure(critical: Bool) {
@@ -748,19 +785,20 @@ enum PhotoLoader {
                   !isCancelled() else { return nil }
 
             let frameCount = CGImageSourceGetCount(source)
-            let rotated = (5...8).contains(info[kCGImagePropertyOrientation] as? Int ?? 1)
+            let orientation = info[kCGImagePropertyOrientation] as? Int ?? 1
+            let rotated = (5...8).contains(orientation)
             let nativeSize = CGSize(width: rotated ? height : width, height: rotated ? width : height)
             let longestEdge = max(width, height)
             let targetMax = min(maxPixelSize, longestEdge)
 
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: targetMax,
-                kCGImageSourceShouldCacheImmediately: true
-            ]
-            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-                  !isCancelled() else { return nil }
+            guard let image = decodeScaledBitmap(
+                from: source,
+                rawWidth: width,
+                rawHeight: height,
+                orientation: orientation,
+                maxPixelSize: targetMax,
+                isCancelled: isCancelled
+            ), !isCancelled() else { return nil }
 
             let isMultiFrame = frameCount > 1
             let isFullResolution = !isMultiFrame
@@ -799,17 +837,19 @@ enum PhotoLoader {
                       let data = readCancellableData(url, isCancelled: isCancelled) else { return nil }
                 return .multiFrameData(data)
             }
-            let rotated = (5...8).contains(properties[kCGImagePropertyOrientation] as? Int ?? 1)
+            let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+            let rotated = (5...8).contains(orientation)
             let nativeSize = CGSize(width: rotated ? height : width, height: rotated ? width : height)
             let targetMax = min(max(width, height), maxPixelSize)
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: targetMax,
-                kCGImageSourceShouldCacheImmediately: true
-            ]
             guard !isCancelled() else { return nil }
-            guard let frame = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            guard let frame = decodeScaledBitmap(
+                from: source,
+                rawWidth: width,
+                rawHeight: height,
+                orientation: orientation,
+                maxPixelSize: targetMax,
+                isCancelled: isCancelled
+            ) else {
                 guard !isCancelled(),
                       let data = readCancellableData(url, isCancelled: isCancelled) else { return nil }
                 return .multiFrameData(data)
@@ -836,9 +876,376 @@ enum PhotoLoader {
         }
     }
 
-    /// Uses chunked cancellable reads for network shares and large files (> 4MB)
-    /// so abandoning a 20MB JPEG or 439MB PNG over SMB aborts within milliseconds
-    /// instead of blocking ImageIO in an uninterruptible C call.
+    /// Page-aligned anonymous `mmap` buffer whose physical pages return directly
+    /// to the OS on `munmap`, bypassing `libmalloc`'s `Malloc Large (empty)` cache.
+    private struct MappedBitmapBuffer {
+        var buffer: vImage_Buffer
+        let byteCount: Int
+
+        init?(width: Int, height: Int) {
+            guard width > 0, height > 0 else { return nil }
+            let rowBytes = ((width * 4) + 63) & ~63
+            let (total, overflow) = rowBytes.multipliedReportingOverflow(by: height)
+            guard !overflow, total > 0 else { return nil }
+            let ptr = mmap(nil, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+            guard let ptr, ptr != MAP_FAILED else { return nil }
+            self.buffer = vImage_Buffer(
+                data: ptr,
+                height: vImagePixelCount(height),
+                width: vImagePixelCount(width),
+                rowBytes: rowBytes
+            )
+            self.byteCount = total
+        }
+
+        func deallocate() {
+            if let data = buffer.data {
+                munmap(data, byteCount)
+            }
+        }
+    }
+
+    /// Decodes, scales, and applies EXIF orientation using `CGImageSourceCreateImageAtIndex`
+    /// plus Accelerate's `vImage` backed by `mmap`/`munmap` instead of
+    /// `CGImageSourceCreateThumbnailAtIndex`.
+    ///
+    /// `CGImageSourceCreateThumbnailAtIndex` internally resizes via `CGContextDrawImage`
+    /// (`ripc_AcquireRIPImageData`), which retains every decoded 10–50 MiB raster inside
+    /// CoreGraphics's process-global `DefaultPurgeableMallocZone` cache, while `malloc`-backed
+    /// large bitmaps linger in `libmalloc`'s `Malloc Large (empty)` cache. Using `mmap`/`munmap`
+    /// with `vImage` returns every physical page to macOS the instant a `CGImage` is released.
+    static func decodeScaledBitmap(
+        from source: CGImageSource,
+        rawWidth: Int,
+        rawHeight: Int,
+        orientation: Int,
+        maxPixelSize: Int,
+        isCancelled: () -> Bool
+    ) -> CGImage? {
+        guard !isCancelled(), rawWidth > 0, rawHeight > 0, maxPixelSize > 0 else { return nil }
+
+        let longestEdge = max(rawWidth, rawHeight)
+        var decodeOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        if longestEdge >= maxPixelSize * 8 {
+            decodeOptions[kCGImageSourceSubsampleFactor] = 8
+        } else if longestEdge >= maxPixelSize * 4 {
+            decodeOptions[kCGImageSourceSubsampleFactor] = 4
+        } else if longestEdge >= maxPixelSize * 2 {
+            decodeOptions[kCGImageSourceSubsampleFactor] = 2
+        }
+
+        guard let decoded = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary),
+              !isCancelled() else {
+            return nil
+        }
+
+        let opaque = isOpaque(decoded)
+        let colorSpace: CGColorSpace
+        if let sourceSpace = decoded.colorSpace,
+           sourceSpace.model == .rgb,
+           sourceSpace.supportsOutput {
+            colorSpace = sourceSpace
+        } else {
+            colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }
+
+        let alphaInfo: CGImageAlphaInfo = opaque ? .noneSkipFirst : .premultipliedFirst
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | alphaInfo.rawValue)
+        var format = vImage_CGImageFormat(
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            colorSpace: Unmanaged.passUnretained(colorSpace),
+            bitmapInfo: bitmapInfo,
+            version: 0,
+            decode: nil,
+            renderingIntent: .defaultIntent
+        )
+
+        guard var current = MappedBitmapBuffer(width: decoded.width, height: decoded.height) else {
+            return nil
+        }
+        var ownsCurrent = true
+        defer {
+            if ownsCurrent { current.deallocate() }
+        }
+
+        var initError = vImageBuffer_InitWithCGImage(
+            &current.buffer,
+            &format,
+            nil,
+            decoded,
+            vImage_Flags(kvImageNoAllocate)
+        )
+        if initError != kvImageNoError,
+           let fallbackSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB() as CGColorSpace? {
+            format.colorSpace = Unmanaged.passUnretained(fallbackSpace)
+            initError = vImageBuffer_InitWithCGImage(
+                &current.buffer,
+                &format,
+                nil,
+                decoded,
+                vImage_Flags(kvImageNoAllocate)
+            )
+        }
+        guard initError == kvImageNoError, !isCancelled() else { return nil }
+
+        // Scale down to fit maxPixelSize while preserving aspect ratio.
+        let srcWidth = Int(current.buffer.width)
+        let srcHeight = Int(current.buffer.height)
+        let srcLongest = max(srcWidth, srcHeight)
+        if srcLongest > maxPixelSize {
+            let scale = Double(maxPixelSize) / Double(srcLongest)
+            let dstWidth = max(1, Int((Double(srcWidth) * scale).rounded()))
+            let dstHeight = max(1, Int((Double(srcHeight) * scale).rounded()))
+            guard var scaled = MappedBitmapBuffer(width: dstWidth, height: dstHeight) else {
+                return nil
+            }
+            let scaleFlags = vImage_Flags(kvImageHighQualityResampling)
+            let tempBytes = vImageScale_ARGB8888(
+                &current.buffer,
+                &scaled.buffer,
+                nil,
+                scaleFlags | vImage_Flags(kvImageGetTempBufferSize)
+            )
+            var tempPtr: UnsafeMutableRawPointer?
+            if tempBytes > 0 {
+                let mapped = mmap(nil, tempBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+                if let mapped, mapped != MAP_FAILED {
+                    tempPtr = mapped
+                }
+            }
+            defer {
+                if let tempPtr, tempBytes > 0 {
+                    munmap(tempPtr, tempBytes)
+                }
+            }
+            let scaleErr = vImageScale_ARGB8888(
+                &current.buffer,
+                &scaled.buffer,
+                tempPtr,
+                scaleFlags
+            )
+            current.deallocate()
+            current = scaled
+            guard scaleErr == kvImageNoError else { return nil }
+        }
+
+        guard !isCancelled() else { return nil }
+
+        // Apply EXIF orientation (2...8) losslessly in vImage.
+        if (2...8).contains(orientation) {
+            guard let oriented = applyEXIFOrientation(orientation, to: current.buffer) else {
+                return nil
+            }
+            current.deallocate()
+            current = oriented
+        }
+
+        guard !isCancelled(), current.buffer.data != nil else { return nil }
+
+        let byteCount = current.byteCount
+        var error = kvImageNoError
+        guard let cgImage = vImageCreateCGImageFromBuffer(
+            &current.buffer,
+            &format,
+            { userData, data in
+                if let data {
+                    munmap(data, Int(bitPattern: userData))
+                }
+            },
+            UnsafeMutableRawPointer(bitPattern: byteCount),
+            vImage_Flags(kvImageNoAllocate),
+            &error
+        )?.takeRetainedValue(), error == kvImageNoError else {
+            return nil
+        }
+        // Ownership of `current.buffer.data` now belongs to `cgImage` (which `munmap`s on dealloc).
+        ownsCurrent = false
+        return cgImage
+    }
+
+    /// Transforms an ARGB8888 buffer from raw EXIF orientation (2...8) into `.up`.
+    /// Note: `vImageRotate90_ARGB8888` operates in image-row coordinates (y downward),
+    /// where `kRotate90DegreesClockwise` (3) rotates 90° clockwise visually.
+    private static func applyEXIFOrientation(_ orientation: Int, to source: vImage_Buffer) -> MappedBitmapBuffer? {
+        var src = source
+        let w = Int(source.width)
+        let h = Int(source.height)
+        let swapsAxes = (5...8).contains(orientation)
+        guard var dst = MappedBitmapBuffer(width: swapsAxes ? h : w, height: swapsAxes ? w : h) else {
+            return nil
+        }
+
+        var bg: [UInt8] = [0, 0, 0, 0]
+        var err = kvImageNoError
+
+        switch orientation {
+        case 2: // Flip horizontal
+            err = vImageHorizontalReflect_ARGB8888(&src, &dst.buffer, vImage_Flags(kvImageNoFlags))
+        case 3: // Rotate 180°
+            err = vImageRotate90_ARGB8888(&src, &dst.buffer, UInt8(kRotate180DegreesClockwise), &bg, vImage_Flags(kvImageNoFlags))
+        case 4: // Flip vertical
+            err = vImageVerticalReflect_ARGB8888(&src, &dst.buffer, vImage_Flags(kvImageNoFlags))
+        case 5: // Transpose: rotate 90° CW then flip horizontal
+            guard var mid = MappedBitmapBuffer(width: h, height: w) else {
+                dst.deallocate()
+                return nil
+            }
+            defer { mid.deallocate() }
+            err = vImageRotate90_ARGB8888(&src, &mid.buffer, UInt8(kRotate90DegreesClockwise), &bg, vImage_Flags(kvImageNoFlags))
+            if err == kvImageNoError {
+                err = vImageHorizontalReflect_ARGB8888(&mid.buffer, &dst.buffer, vImage_Flags(kvImageNoFlags))
+            }
+        case 6: // Rotate 90° CW
+            err = vImageRotate90_ARGB8888(&src, &dst.buffer, UInt8(kRotate90DegreesClockwise), &bg, vImage_Flags(kvImageNoFlags))
+        case 7: // Transverse: rotate 90° CCW then flip horizontal
+            guard var mid = MappedBitmapBuffer(width: h, height: w) else {
+                dst.deallocate()
+                return nil
+            }
+            defer { mid.deallocate() }
+            err = vImageRotate90_ARGB8888(&src, &mid.buffer, UInt8(kRotate90DegreesCounterClockwise), &bg, vImage_Flags(kvImageNoFlags))
+            if err == kvImageNoError {
+                err = vImageHorizontalReflect_ARGB8888(&mid.buffer, &dst.buffer, vImage_Flags(kvImageNoFlags))
+            }
+        case 8: // Rotate 90° CCW
+            err = vImageRotate90_ARGB8888(&src, &dst.buffer, UInt8(kRotate90DegreesCounterClockwise), &bg, vImage_Flags(kvImageNoFlags))
+        default:
+            dst.deallocate()
+            return nil
+        }
+
+        guard err == kvImageNoError else {
+            dst.deallocate()
+            return nil
+        }
+        return dst
+    }
+
+    /// Materializes an uncached `CGImage` into an app-owned `mmap`/`munmap`-backed
+    /// BGRA8888 `CGImage` so ImageIO's `DefaultPurgeableMallocZone` and CoreGraphics's
+    /// RIP cache never retain decoded bitmaps after Photonic clears its caches.
+    static func materializeMappedBitmap(_ decoded: CGImage) -> CGImage? {
+        let opaque = isOpaque(decoded)
+        let colorSpace: CGColorSpace
+        if let sourceSpace = decoded.colorSpace,
+           sourceSpace.model == .rgb,
+           sourceSpace.supportsOutput {
+            colorSpace = sourceSpace
+        } else {
+            colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }
+
+        let alphaInfo: CGImageAlphaInfo = opaque ? .noneSkipFirst : .premultipliedFirst
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | alphaInfo.rawValue)
+        var format = vImage_CGImageFormat(
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            colorSpace: Unmanaged.passUnretained(colorSpace),
+            bitmapInfo: bitmapInfo,
+            version: 0,
+            decode: nil,
+            renderingIntent: .defaultIntent
+        )
+
+        guard var current = MappedBitmapBuffer(width: decoded.width, height: decoded.height) else {
+            return nil
+        }
+        var ownsCurrent = true
+        defer {
+            if ownsCurrent { current.deallocate() }
+        }
+
+        var initError = vImageBuffer_InitWithCGImage(
+            &current.buffer,
+            &format,
+            nil,
+            decoded,
+            vImage_Flags(kvImageNoAllocate)
+        )
+        if initError != kvImageNoError,
+           let fallbackSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB() as CGColorSpace? {
+            format.colorSpace = Unmanaged.passUnretained(fallbackSpace)
+            initError = vImageBuffer_InitWithCGImage(
+                &current.buffer,
+                &format,
+                nil,
+                decoded,
+                vImage_Flags(kvImageNoAllocate)
+            )
+        }
+        guard initError == kvImageNoError, current.buffer.data != nil else { return nil }
+
+        let byteCount = current.byteCount
+        var error = kvImageNoError
+        guard let cgImage = vImageCreateCGImageFromBuffer(
+            &current.buffer,
+            &format,
+            { userData, data in
+                if let data {
+                    munmap(data, Int(bitPattern: userData))
+                }
+            },
+            UnsafeMutableRawPointer(bitPattern: byteCount),
+            vImage_Flags(kvImageNoAllocate),
+            &error
+        )?.takeRetainedValue(), error == kvImageNoError else {
+            return nil
+        }
+        ownsCurrent = false
+        return cgImage
+    }
+
+    /// Reads up to `maxBytes` from `url` into an `mmap`/`munmap`-backed `Data`
+    /// so network JPEG headers never inflate `DefaultMallocZone` (`Malloc Small`).
+    static func readMappedPrefix(
+        from url: URL,
+        maxBytes: Int,
+        isCancelled: () -> Bool = { false }
+    ) -> Data? {
+        guard !isCancelled(), maxBytes > 0 else { return nil }
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        let pageSize = Int(getpagesize())
+        let capacity = ((maxBytes + pageSize - 1) / pageSize) * pageSize
+        guard let ptr = mmap(nil, capacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+              ptr != MAP_FAILED else {
+            return nil
+        }
+
+        var totalRead = 0
+        while totalRead < maxBytes, !isCancelled() {
+            let n = read(fd, ptr.advanced(by: totalRead), maxBytes - totalRead)
+            if n > 0 {
+                totalRead += n
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                munmap(ptr, capacity)
+                return nil
+            }
+        }
+
+        guard !isCancelled(), totalRead > 0 else {
+            munmap(ptr, capacity)
+            return nil
+        }
+        return Data(bytesNoCopy: ptr, count: totalRead, deallocator: .custom { rawPtr, _ in
+            munmap(rawPtr, capacity)
+        })
+    }
+
+    /// Uses chunked cancellable reads into an `mmap`-backed buffer for network shares
+    /// and large files (> 4MB) so abandoning a 20MB JPEG or 439MB PNG over SMB aborts
+    /// within milliseconds and returns every byte to macOS on `munmap` without leaving
+    /// freed buffers in `libmalloc`'s `Malloc Large (empty)` deferred-reclaim pool.
     private static func makeImageSource(
         for url: URL,
         isCancelled: () -> Bool
@@ -867,42 +1274,58 @@ enum PhotoLoader {
         expectedSize: Int = 0,
         isCancelled: () -> Bool
     ) -> Data? {
-        guard !isCancelled(), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
+        guard !isCancelled() else { return nil }
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
 
-        var data = Data()
-        if expectedSize > 0 && expectedSize <= 64 * 1024 * 1024 {
-            data.reserveCapacity(expectedSize)
+        let pageSize = Int(getpagesize())
+        func alignToPage(_ size: Int) -> Int {
+            ((max(size, chunkSize) + pageSize - 1) / pageSize) * pageSize
         }
 
+        var capacity = alignToPage(expectedSize > 0 ? expectedSize : chunkSize)
+        guard var buffer = mmap(nil, capacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+              buffer != MAP_FAILED else {
+            return nil
+        }
+
+        var bytesRead = 0
         while !isCancelled() {
-            let status: ChunkReadStatus = autoreleasepool {
-                do {
-                    guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
-                        return .eof
-                    }
-                    data.append(chunk)
-                    return .continued
-                } catch {
-                    return .failed
+            if bytesRead == capacity {
+                let nextCapacity = alignToPage(capacity * 2)
+                guard let grown = mmap(nil, nextCapacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+                      grown != MAP_FAILED else {
+                    munmap(buffer, capacity)
+                    return nil
                 }
+                memcpy(grown, buffer, bytesRead)
+                munmap(buffer, capacity)
+                buffer = grown
+                capacity = nextCapacity
             }
-            switch status {
-            case .continued:
-                continue
-            case .eof:
+
+            let toRead = min(chunkSize, capacity - bytesRead)
+            let n = read(fd, buffer.advanced(by: bytesRead), toRead)
+            if n > 0 {
+                bytesRead += n
+            } else if n == 0 {
                 break
-            case .failed:
+            } else if errno == EINTR {
+                continue
+            } else {
+                munmap(buffer, capacity)
                 return nil
             }
-            break
         }
-        return (!isCancelled() && !data.isEmpty) ? data : nil
-    }
 
-    private enum ChunkReadStatus {
-        case continued
-        case eof
-        case failed
+        guard !isCancelled(), bytesRead > 0 else {
+            munmap(buffer, capacity)
+            return nil
+        }
+        let finalCapacity = capacity
+        return Data(bytesNoCopy: buffer, count: bytesRead, deallocator: .custom { rawPtr, _ in
+            munmap(rawPtr, finalCapacity)
+        })
     }
 }

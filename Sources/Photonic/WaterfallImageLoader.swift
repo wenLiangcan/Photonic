@@ -18,8 +18,17 @@ actor WaterfallImageLoader {
         suppliedDiskCache = diskCache
     }
 
+    nonisolated var memoryUsageBytes: Int {
+        thumbnailCache.memoryUsageBytes
+    }
+
+    nonisolated func clearThumbnailCache() {
+        thumbnailCache.clear()
+    }
+
     func clearMemory() async {
         thumbnailCache.clear()
+        aspectRatioCache.removeAll(keepingCapacity: false)
         for reader in headerReaders {
             await reader.clearSources()
         }
@@ -72,9 +81,13 @@ actor WaterfallImageLoader {
         if let cached = thumbnailCache.image(for: key) { return Preview(image: cached, isFinal: true) }
         let previewKey = key + "#preview"
         if let cached = thumbnailCache.image(for: previewKey) { return Preview(image: cached, isFinal: false) }
+        let generation = thumbnailCache.currentGeneration
         let preview = await headerReader(for: item).preview(for: item, size: size, key: key,
                                                             diskCache: item.thumbnailVersion == nil ? nil : diskCache)
-        if let preview { thumbnailCache.insert(preview.image, for: preview.isFinal ? key : previewKey) }
+        guard !Task.isCancelled else { return nil }
+        if let preview {
+            thumbnailCache.insert(preview.image, for: preview.isFinal ? key : previewKey, ifGeneration: generation)
+        }
         return preview
     }
 
@@ -95,8 +108,13 @@ actor WaterfallImageLoader {
     }
 
     nonisolated private static func readAspectRatio(from url: URL) -> CGFloat? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return aspectRatio(of: source)
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(
+                url as CFURL,
+                [kCGImageSourceShouldCache: false] as CFDictionary
+            ) else { return nil }
+            return aspectRatio(of: source)
+        }
     }
 
     nonisolated static func aspectRatio(of source: CGImageSource) -> CGFloat? {
@@ -117,6 +135,7 @@ actor WaterfallImageLoader {
 private final class ThumbnailCache: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock()
     private let storage = MemoryBudgetCache<String, CGImage>(maxBytes: 64 * 1024 * 1024, maxCount: 120)
+    private var generation: UInt64 = 0
     private let memoryPressureSource: DispatchSourceMemoryPressure
 
     init() {
@@ -143,33 +162,50 @@ private final class ThumbnailCache: @unchecked Sendable {
         memoryPressureSource.cancel()
     }
 
+    var currentGeneration: UInt64 {
+        lock.withLock { generation }
+    }
+
+    var memoryUsageBytes: Int {
+        lock.withLock { storage.totalBytes }
+    }
+
     func image(for key: String) -> CGImage? {
         lock.withLock { storage.value(forKey: key) }
     }
 
-    func insert(_ image: CGImage, for key: String) {
+    func insert(_ image: CGImage, for key: String, ifGeneration expectedGeneration: UInt64? = nil) {
         let cost = max(1, image.bytesPerRow * image.height)
-        lock.withLock { storage.insert(image, forKey: key, cost: cost) }
+        lock.withLock {
+            if let expectedGeneration, generation != expectedGeneration { return }
+            storage.insert(image, forKey: key, cost: cost)
+        }
     }
 
     func clear() {
-        lock.withLock { storage.removeAll() }
+        lock.withLock {
+            generation &+= 1
+            storage.removeAll()
+        }
     }
 }
 
 private actor ThumbnailDecoder {
     func thumbnail(for url: URL, size: Int, key: String, cache: ThumbnailCache,
                    diskCache: NetworkThumbnailDiskCache?) -> CGImage? {
+        let generation = cache.currentGeneration
         guard !Task.isCancelled else { return nil }
         if let cached = cache.image(for: key) { return cached }
         if let saved = diskCache?.image(for: key) {
-            cache.insert(saved, for: key)
+            guard !Task.isCancelled else { return nil }
+            cache.insert(saved, for: key, ifGeneration: generation)
             return saved
         }
         guard let image = Self.makeThumbnail(from: url, maxPixelSize: size) else { return nil }
-        cache.insert(image, for: key)
+        guard !Task.isCancelled else { return nil }
+        cache.insert(image, for: key, ifGeneration: generation)
         diskCache?.insert(image, for: key)
-        return Task.isCancelled ? nil : image
+        return image
     }
 
     private static func makeThumbnail(from url: URL, maxPixelSize: Int) -> CGImage? {
@@ -178,6 +214,24 @@ private actor ThumbnailDecoder {
                   let source = CGImageSourceCreateWithURL(url as CFURL, [
                     kCGImageSourceShouldCache: false
                   ] as CFDictionary) else { return nil }
+
+            if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let width = properties[kCGImagePropertyPixelWidth] as? Int,
+               let height = properties[kCGImagePropertyPixelHeight] as? Int,
+               width > 0, height > 0 {
+                let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+                let targetMax = min(max(width, height), maxPixelSize)
+                if let image = PhotoLoader.decodeScaledBitmap(
+                    from: source,
+                    rawWidth: width,
+                    rawHeight: height,
+                    orientation: orientation,
+                    maxPixelSize: targetMax,
+                    isCancelled: { Task.isCancelled }
+                ) {
+                    return image
+                }
+            }
 
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,

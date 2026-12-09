@@ -178,6 +178,15 @@ final class WaterfallScrollView: NSScrollView {
         settleTask = nil
         canvas?.activity.isScrolling = false
         canvas = nil
-        for button in buttons.values { button.recycle() }
+        for button in buttons.values {
+            button.recycle()
+            button.removeFromSuperview()
+        }
+        buttons.removeAll()
+        for button in spareButtons {
+            button.recycle()
+            button.removeFromSuperview()
+        }
+        spareButtons.removeAll()
     }
 }

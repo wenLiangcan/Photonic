@@ -12,8 +12,8 @@ actor NetworkPreviewReader {
     init() {
         // Bound cached incremental CGImageSources tightly because Lightroom
         // JPEGs carry large XMP tag trees (~200–400 KB parsed per source).
-        sources.countLimit = 24
-        sources.totalCostLimit = 4 * 1024 * 1024
+        sources.countLimit = 6
+        sources.totalCostLimit = 1024 * 1024
     }
 
     func clearSources() {
@@ -21,7 +21,9 @@ actor NetworkPreviewReader {
     }
 
     func aspectRatio(for item: ViewerItem) -> CGFloat? {
-        source(for: item).flatMap(WaterfallImageLoader.aspectRatio)
+        autoreleasepool {
+            source(for: item).flatMap(WaterfallImageLoader.aspectRatio)
+        }
     }
 
     func preview(for item: ViewerItem, size: Int, key: String,
@@ -30,42 +32,45 @@ actor NetworkPreviewReader {
         if let saved = diskCache?.image(for: key) {
             return .init(image: saved, isFinal: true)
         }
-        guard item.isNetworkJPEG, let source = source(for: item), !Task.isCancelled else { return nil }
-        // ImageIO can synthesize a thumbnail when these keys are omitted.
-        // A partial source must only be used to decode an existing preview.
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: false,
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: size
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-              let ratio = WaterfallImageLoader.aspectRatio(of: source),
-              abs(CGFloat(image.width) - CGFloat(image.height) * ratio) <= max(2, ratio) else { return nil }
-        let isFinal = max(image.width, image.height) >= size
-        if isFinal { diskCache?.insert(image, for: key) }
-        return .init(image: image, isFinal: isFinal)
+        return autoreleasepool {
+            guard item.isNetworkJPEG, let source = source(for: item), !Task.isCancelled else { return nil }
+            // ImageIO can synthesize a thumbnail when these keys are omitted.
+            // A partial source must only be used to decode an existing preview.
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: false,
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceThumbnailMaxPixelSize: size
+            ]
+            guard let raw = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+                  let image = PhotoLoader.materializeMappedBitmap(raw),
+                  let ratio = WaterfallImageLoader.aspectRatio(of: source),
+                  abs(CGFloat(image.width) - CGFloat(image.height) * ratio) <= max(2, ratio) else { return nil }
+            let isFinal = max(image.width, image.height) >= size
+            if isFinal { diskCache?.insert(image, for: key) }
+            return .init(image: image, isFinal: isFinal)
+        }
     }
 
     private func source(for item: ViewerItem) -> CGImageSource? {
         guard !Task.isCancelled else { return nil }
         let key = item.thumbnailKey as NSString
         if let cached = sources.object(forKey: key) { return cached }
-        guard let file = try? FileHandle(forReadingFrom: item.url) else { return nil }
-        defer { try? file.close() }
 
         let source = CGImageSourceCreateIncremental([kCGImageSourceShouldCache: false] as CFDictionary)
-        var header = Data()
-        for length in [64 * 1024, 192 * 1024] {
-            guard !Task.isCancelled, let bytes = try? file.read(upToCount: length), !bytes.isEmpty else { break }
-            header.append(bytes)
-            CGImageSourceUpdateData(source, header as CFData, bytes.count < length)
+        for length in [64 * 1024, 256 * 1024] {
+            guard !Task.isCancelled,
+                  let header = PhotoLoader.readMappedPrefix(from: item.url, maxBytes: length, isCancelled: { Task.isCancelled }) else {
+                break
+            }
+            CGImageSourceUpdateData(source, header as CFData, header.count < length)
             if WaterfallImageLoader.aspectRatio(of: source) != nil {
                 sources.setObject(source, forKey: key, cost: header.count)
                 return source
             }
-            if bytes.count < length { break }
+            if header.count < length { break }
         }
         return nil
     }
@@ -150,18 +155,39 @@ final class NetworkThumbnailDiskCache: Sendable {
     }
 
     func image(for key: String) -> CGImage? {
-        guard limitMiB > 0, let data = cache?.cachedResponse(for: request(for: key))?.data,
-              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        autoreleasepool {
+            guard limitMiB > 0, let data = cache?.cachedResponse(for: request(for: key))?.data,
+                  let source = CGImageSourceCreateWithData(
+                    data as CFData,
+                    [kCGImageSourceShouldCache: false] as CFDictionary
+                  ),
+                  let raw = CGImageSourceCreateImageAtIndex(
+                    source,
+                    0,
+                    [
+                        kCGImageSourceShouldCache: false,
+                        kCGImageSourceShouldCacheImmediately: false
+                    ] as CFDictionary
+                  ) else { return nil }
+            return PhotoLoader.materializeMappedBitmap(raw)
+        }
     }
 
     func insert(_ image: CGImage, for key: String) {
-        guard cache != nil, let generation = writeGeneration else { return }
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else { return }
-        store(data as Data, type: "image/png", key: key, generation: generation)
+        autoreleasepool {
+            guard cache != nil, let generation = writeGeneration else { return }
+            let opaque = PhotoLoader.isOpaque(image)
+            let uti = (opaque ? UTType.jpeg : UTType.png).identifier as CFString
+            let mimeType = opaque ? "image/jpeg" : "image/png"
+            let options: CFDictionary? = opaque
+                ? [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary
+                : nil
+            let data = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(data, uti, 1, nil) else { return }
+            CGImageDestinationAddImage(destination, image, options)
+            guard CGImageDestinationFinalize(destination) else { return }
+            store(data as Data, type: mimeType, key: key, generation: generation)
+        }
     }
 
     private func store(_ data: Data, type: String, key: String, generation: UInt64) {

@@ -141,24 +141,8 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
         let window = ViewerOverlayWindow(contentRect: frame)
         window.viewer.window = window
         let overlayRoot = OverlayRootView(frame: NSRect(origin: .zero, size: frame.size))
-        let hostingView = TransparentHostingView(
-            rootView: ContentView()
-                .environmentObject(window.viewer)
-                .frame(minWidth: 760, minHeight: 520)
-        )
-        hostingView.translatesAutoresizingMaskIntoConstraints = false
-        // The title bar is hidden and transparent; don't let SwiftUI reserve
-        // its safe area, so the photo plane reaches the window's top edge.
-        hostingView.safeAreaRegions = []
-        overlayRoot.addSubview(hostingView)
-        NSLayoutConstraint.activate([
-            hostingView.leadingAnchor.constraint(equalTo: overlayRoot.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: overlayRoot.trailingAnchor),
-            hostingView.topAnchor.constraint(equalTo: overlayRoot.topAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: overlayRoot.bottomAnchor)
-        ])
-
         window.contentView = overlayRoot
+        window.installHostingView()
         window.installBackdrop()
         window.makeKeyAndOrderFrontOptimized()
         windows.append(window)
@@ -712,6 +696,29 @@ final class ViewerOverlayWindow: NSWindow, NSWindowDelegate {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    func installHostingView() {
+        guard let overlayRoot = contentView else { return }
+        for subview in overlayRoot.subviews {
+            subview.removeFromSuperview()
+        }
+        let hostingView = TransparentHostingView(
+            rootView: ContentView()
+                .environmentObject(viewer)
+                .frame(minWidth: 760, minHeight: 520)
+        )
+        hostingView.translatesAutoresizingMaskIntoConstraints = false
+        // The title bar is hidden and transparent; don't let SwiftUI reserve
+        // its safe area, so the photo plane reaches the window's top edge.
+        hostingView.safeAreaRegions = []
+        overlayRoot.addSubview(hostingView)
+        NSLayoutConstraint.activate([
+            hostingView.leadingAnchor.constraint(equalTo: overlayRoot.leadingAnchor),
+            hostingView.trailingAnchor.constraint(equalTo: overlayRoot.trailingAnchor),
+            hostingView.topAnchor.constraint(equalTo: overlayRoot.topAnchor),
+            hostingView.bottomAnchor.constraint(equalTo: overlayRoot.bottomAnchor)
+        ])
+    }
 
     func installBackdrop() {
         guard backdropWindow == nil else { return }

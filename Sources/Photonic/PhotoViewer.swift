@@ -193,7 +193,69 @@ struct PhotoViewer: View {
 
     var body: some View {
         ZStack {
+            // Keep the focus target as a leaf sibling so SwiftUI's FocusBridge
+            // keyViewProxyCache never retains ImageCanvas's responder subtree
+            // (and its resolved CGImages) after PhotoViewer is dismissed.
+            Color.clear
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .focusable()
+                .focused($viewerHasFocus)
+                .focusEffectDisabled()
+                .onKeyPress(.escape) {
+                    if viewer.isShortcutReferenceVisible { viewer.isShortcutReferenceVisible = false }
+                    else if viewer.isComparing { viewer.isComparing = false }
+                    else { viewer.closeImage() }
+                    return .handled
+                }
+                .onKeyPress(.leftArrow) {
+                    if viewer.viewMode == .waterfall { viewer.navigateWaterfall(.left) }
+                    else { viewer.previous() }
+                    return .handled
+                }
+                .onKeyPress(.rightArrow) {
+                    if viewer.viewMode == .waterfall { viewer.navigateWaterfall(.right) }
+                    else { viewer.next() }
+                    return .handled
+                }
+                .onKeyPress(.space) {
+                    viewer.toggleSlideshow()
+                    return .handled
+                }
+                .onKeyPress("h") {
+                    guard viewer.viewMode == .waterfall else { return .ignored }
+                    viewer.navigateWaterfall(.left)
+                    return .handled
+                }
+                .onKeyPress("j") {
+                    if viewer.viewMode == .waterfall { viewer.navigateWaterfall(.down) }
+                    else { viewer.previous() }
+                    return .handled
+                }
+                .onKeyPress("k") {
+                    if viewer.viewMode == .waterfall { viewer.navigateWaterfall(.up) }
+                    else { viewer.next() }
+                    return .handled
+                }
+                .onKeyPress("l") {
+                    guard viewer.viewMode == .waterfall else { return .ignored }
+                    viewer.navigateWaterfall(.right)
+                    return .handled
+                }
+                .onKeyPress("?") {
+                    viewer.toggleShortcutReference()
+                    return .handled
+                }
+
             viewerCanvas
+
+            PointerTrackingOverlay(
+                onActivity: { controlVisibility.pointerActivity() },
+                onExit: {
+                    controlVisibility.pointerExited()
+                    revealCursorIfNeeded()
+                }
+            )
 
             WindowDragHandle()
                 .frame(height: 48)
@@ -283,15 +345,6 @@ struct PhotoViewer: View {
         .animation(.easeOut(duration: 0.18), value: viewer.navigationLoopFeedback?.id)
         .animation(.easeOut(duration: 0.18), value: viewer.slideshowFeedback?.id)
         .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: isInspectorVisible)
-        .onContinuousHover { phase in
-            switch phase {
-            case .active:
-                controlVisibility.pointerActivity()
-            case .ended:
-                controlVisibility.pointerExited()
-                revealCursorIfNeeded()
-            }
-        }
         .onAppear {
             controlVisibility.bind(to: viewer.window)
             controlVisibility.scheduleHide()
@@ -334,53 +387,6 @@ struct PhotoViewer: View {
         .onDisappear {
             controlVisibility.cancel()
             revealCursorIfNeeded()
-        }
-        .focusable()
-        .focused($viewerHasFocus)
-        .focusEffectDisabled()
-        .onKeyPress(.escape) {
-            if viewer.isShortcutReferenceVisible { viewer.isShortcutReferenceVisible = false }
-            else if viewer.isComparing { viewer.isComparing = false }
-            else { viewer.closeImage() }
-            return .handled
-        }
-        .onKeyPress(.leftArrow) {
-            if viewer.viewMode == .waterfall { viewer.navigateWaterfall(.left) }
-            else { viewer.previous() }
-            return .handled
-        }
-        .onKeyPress(.rightArrow) {
-            if viewer.viewMode == .waterfall { viewer.navigateWaterfall(.right) }
-            else { viewer.next() }
-            return .handled
-        }
-        .onKeyPress(.space) {
-            viewer.toggleSlideshow()
-            return .handled
-        }
-        .onKeyPress("h") {
-            guard viewer.viewMode == .waterfall else { return .ignored }
-            viewer.navigateWaterfall(.left)
-            return .handled
-        }
-        .onKeyPress("j") {
-            if viewer.viewMode == .waterfall { viewer.navigateWaterfall(.down) }
-            else { viewer.previous() }
-            return .handled
-        }
-        .onKeyPress("k") {
-            if viewer.viewMode == .waterfall { viewer.navigateWaterfall(.up) }
-            else { viewer.next() }
-            return .handled
-        }
-        .onKeyPress("l") {
-            guard viewer.viewMode == .waterfall else { return .ignored }
-            viewer.navigateWaterfall(.right)
-            return .handled
-        }
-        .onKeyPress("?") {
-            viewer.toggleShortcutReference()
-            return .handled
         }
     }
 
@@ -1215,6 +1221,59 @@ private struct ZoomPercentageIndicator: View {
 private struct WindowDragHandle: NSViewRepresentable {
     func makeNSView(context: Context) -> WindowDragView { WindowDragView() }
     func updateNSView(_ nsView: WindowDragView, context: Context) {}
+}
+
+private struct PointerTrackingOverlay: NSViewRepresentable {
+    let onActivity: () -> Void
+    let onExit: () -> Void
+
+    func makeNSView(context: Context) -> PointerTrackingView {
+        let view = PointerTrackingView()
+        view.onActivity = onActivity
+        view.onExit = onExit
+        return view
+    }
+
+    func updateNSView(_ nsView: PointerTrackingView, context: Context) {
+        nsView.onActivity = onActivity
+        nsView.onExit = onExit
+    }
+}
+
+private final class PointerTrackingView: NSView {
+    var onActivity: (() -> Void)?
+    var onExit: (() -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override var acceptsFirstResponder: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onActivity?()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        onActivity?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onExit?()
+    }
 }
 
 private final class WindowDragView: NSView {

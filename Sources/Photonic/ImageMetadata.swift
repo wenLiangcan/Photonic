@@ -43,9 +43,17 @@ actor ImageMetadataLoader {
         func insert(_ metadata: PhotoMetadata, for key: NSString) {
             storage.setObject(CacheEntry(metadata), forKey: key)
         }
+
+        func removeAll() {
+            storage.removeAllObjects()
+        }
     }
 
     nonisolated private let cache = MetadataCache()
+
+    nonisolated func clear() {
+        cache.removeAll()
+    }
 
     nonisolated func cachedMetadata(for url: URL) -> PhotoMetadata? {
         cache.metadata(for: cacheKey(for: url))

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
@@ -135,6 +136,13 @@ struct ZoomCommand: Equatable, Sendable {
 
 @MainActor
 final class ViewerStore: ObservableObject {
+    private struct WeakViewerStore {
+        weak var store: ViewerStore?
+    }
+
+    private static var activeStores: [ObjectIdentifier: WeakViewerStore] = [:]
+    private static var memoryReclaimTask: Task<Void, Never>?
+
     weak var window: NSWindow?
     let swipeController = SinglePhotoSwipeController()
     @Published private(set) var items: [ViewerItem] = []
@@ -157,11 +165,28 @@ final class ViewerStore: ObservableObject {
     @Published var navigationLoopFeedback: NavigationLoopFeedback?
     @Published var slideshowFeedback: SlideshowFeedback?
 
+    private let imageCache: ImageCache
+    private let waterfallLoader: WaterfallImageLoader
+    private let metadataLoader: ImageMetadataLoader
+    private let releasesCachesWithoutWindow: Bool
     private var slideshowTask: Task<Void, Never>?
     private var openPanel: NSOpenPanel?
     private let supportedExtensions: Set<String> = [
         "jpg", "jpeg", "png", "heic", "heif", "hif", "gif", "tif", "tiff", "bmp", "webp"
     ]
+
+    init(
+        imageCache: ImageCache = .shared,
+        waterfallLoader: WaterfallImageLoader = .shared,
+        metadataLoader: ImageMetadataLoader = .shared,
+        releasesCachesWithoutWindow: Bool = false
+    ) {
+        self.imageCache = imageCache
+        self.waterfallLoader = waterfallLoader
+        self.metadataLoader = metadataLoader
+        self.releasesCachesWithoutWindow = releasesCachesWithoutWindow
+        Self.activeStores[ObjectIdentifier(self)] = WeakViewerStore(store: self)
+    }
 
     deinit {
         slideshowTask?.cancel()
@@ -234,6 +259,8 @@ final class ViewerStore: ObservableObject {
     }
 
     func open(urls: [URL]) {
+        Self.memoryReclaimTask?.cancel()
+        Self.memoryReclaimTask = nil
         dismissOpenPanel()
         let inputs = urls.map(\.standardizedFileURL)
         var selectedFile: URL?
@@ -284,8 +311,51 @@ final class ViewerStore: ObservableObject {
         isShortcutReferenceVisible = false
         navigationLoopFeedback = nil
         slideshowFeedback = nil
-        if window != nil {
-            ImageCache.shared.trimFullResolution()
+        releaseUnusedMemoryIfIdle()
+    }
+
+    private func releaseUnusedMemoryIfIdle() {
+        guard window != nil || releasesCachesWithoutWindow else { return }
+        Self.activeStores = Self.activeStores.filter { $0.value.store != nil }
+        let hasOpenPeer = Self.activeStores.values.contains {
+            guard let store = $0.store, store !== self else { return false }
+            return store.imageCache === imageCache && store.currentItem != nil
+        }
+        guard !hasOpenPeer else { return }
+
+        imageCache.clear()
+        waterfallLoader.clearThumbnailCache()
+        metadataLoader.clear()
+
+        let cache = imageCache
+        let loader = waterfallLoader
+        Self.memoryReclaimTask?.cancel()
+        Self.memoryReclaimTask = Task { @MainActor [weak self] in
+            await loader.clearMemory()
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            if let overlayWindow = self?.window as? ViewerOverlayWindow,
+               self?.currentItem == nil,
+               overlayWindow.isVisible,
+               overlayWindow.attachedSheet == nil {
+                overlayWindow.installHostingView()
+            }
+            // Allow the replaced NSHostingView, its AttributeGraph, and Core Animation
+            // layers to finish deallocating before returning free pages to the OS.
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            Self.activeStores = Self.activeStores.filter { $0.value.store != nil }
+            let peerReopened = Self.activeStores.values.contains {
+                guard let store = $0.store else { return false }
+                return store.imageCache === cache && store.currentItem != nil
+            }
+            guard !peerReopened else { return }
+            cache.clear()
+            loader.clearThumbnailCache()
+            malloc_zone_pressure_relief(nil, 0)
+            if let purgeable = malloc_default_purgeable_zone() {
+                malloc_zone_pressure_relief(purgeable, 0)
+            }
         }
     }
 
