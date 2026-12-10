@@ -250,7 +250,7 @@ private struct CarouselPhoto: View {
 
     private struct DetailTaskKey: Equatable {
         let selected: Bool
-        let requiredPixelSize: Int
+        let requiredPixelSize: Int?
         let hdrRevision: UInt64
     }
 
@@ -266,7 +266,7 @@ private struct CarouselPhoto: View {
     @State private var previewHDRRevision: UInt64?
     @State private var detail: CachedDetailPhoto?
     @State private var detailHDRRevision: UInt64?
-    @State private var requiredPixelSize = ImageCache.previewMaxPixelSize
+    @State private var requiredPixelSize: Int?
     @State private var failed = false
     @State private var showLoadingIndicator = false
     @State private var lastRotation = 0.0
@@ -283,7 +283,10 @@ private struct CarouselPhoto: View {
         if let detail, detailHDRRevision == hdrSettings.revision {
             return detail
         }
-        return ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: requiredPixelSize)
+        return ImageCache.shared.cachedDetailPhoto(
+            for: item.url,
+            minPixelSize: requiredPixelSize ?? ImageCache.previewMaxPixelSize
+        )
     }
 
     private var displayedPhoto: DecodedPhoto? {
@@ -404,7 +407,8 @@ private struct CarouselPhoto: View {
                 }
 
                 if currentPreview == nil && currentDetail == nil {
-                    if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: requiredPixelSize) {
+                    let initialMinPixels = requiredPixelSize ?? ImageCache.previewMaxPixelSize
+                    if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: initialMinPixels) {
                         detail = cachedDetail
                         detailHDRRevision = revision
                         failed = false
@@ -422,10 +426,22 @@ private struct CarouselPhoto: View {
 
                 guard !Task.isCancelled else { return }
 
-                // Upgrade on demand whenever the current display size or zoom
-                // needs sharper pixels than the slide preview, or for animated
-                // multi-frame images (GIF) or preview fallbacks.
-                let targetPixels = requiredPixelSize
+                // Wait for ImageCanvas to measure the exact physical screen pixels
+                // before decoding a display-resolution detail bitmap. If no preview
+                // could be decoded (e.g. multi-frame or fallback formats), proceed
+                // immediately so the detail fallback path can load the image.
+                let targetPixels: Int
+                if let measured = requiredPixelSize {
+                    targetPixels = measured
+                } else if currentPreview != nil {
+                    return
+                } else {
+                    targetPixels = ImageCache.previewMaxPixelSize
+                }
+
+                // Upgrade on demand whenever the current display size, bit depth,
+                // or zoom needs sharper pixels than the slide preview, or for
+                // animated multi-frame images (GIF/AVIFS) and preview fallbacks.
                 if let activeDetail = currentDetail, activeDetail.satisfies(maxPixelSize: targetPixels) {
                     detail = activeDetail
                     detailHDRRevision = revision

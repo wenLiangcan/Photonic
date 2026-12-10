@@ -6,6 +6,7 @@ struct WaterfallCanvas: NSViewRepresentable {
     let viewer: ViewerStore
     let selectionIndex: Int
     let pixelSize: Int
+    let displayScale: CGFloat
     let loadingEnabled: Bool
     let activity: WaterfallScrollActivity
     var hdrEnabled: Bool = false
@@ -167,8 +168,15 @@ final class WaterfallScrollView: NSScrollView {
             }
             let frame = tile.frame.offsetBy(dx: Self.padding, dy: Self.padding)
             if button.frame != frame { button.frame = frame }
+            // Size each tile from its actual longest rendered edge so portrait
+            // photos get full Retina pixels instead of upscaling from width-only thumbnails.
+            let tileLongestPixels = Int(ceil(max(tile.frame.width, tile.frame.height) * max(canvas.displayScale, 1)))
+            let tilePixelSize = min(
+                max(canvas.pixelSize, WaterfallImageLoader.thumbnailPixelSize(tileLongestPixels)),
+                ImageCache.previewMaxPixelSize
+            )
             button.configure(item: tile.item, viewer: canvas.viewer, selected: tile.id == selection,
-                             size: canvas.pixelSize, enabled: canvas.loadingEnabled,
+                             size: tilePixelSize, enabled: canvas.loadingEnabled,
                              inViewport: sample.mayIntersect(tile.frame, height: bounds.height), scrolling: scrolling,
                              hdrEnabled: canvas.hdrEnabled, hdrRevision: canvas.hdrRevision)
         }

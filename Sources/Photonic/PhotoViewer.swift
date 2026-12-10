@@ -899,6 +899,7 @@ struct ImageCanvas: View {
                         }
 
                         photoView(for: photo)
+                            .interpolation(.high)
                             .resizable()
                             .allowedDynamicRange(allowedDynamicRange)
                             .frame(width: displaySize.width, height: displaySize.height)
@@ -984,6 +985,7 @@ struct ImageCanvas: View {
                 }
             }
             .onChange(of: targetPixels, initial: true) { _, next in
+                guard displaySize.width > 0, displaySize.height > 0 else { return }
                 onRequiredPixelSizeChange(next)
             }
             .task(id: zoomIndicatorToken) {
@@ -1003,7 +1005,7 @@ struct ImageCanvas: View {
     private func photoView(for photo: DecodedPhoto) -> Image {
         switch photo {
         case .cgImage(let cgImage, _):
-            Image(decorative: cgImage, scale: 1, orientation: .up)
+            Image(decorative: cgImage, scale: max(displayScale, 1), orientation: .up)
         case .nsImage(let nsImage, _):
             Image(nsImage: nsImage)
         }
@@ -1135,7 +1137,9 @@ struct ImageCanvas: View {
 
     private func baseImageSize(for photo: DecodedPhoto, in canvasSize: CGSize) -> CGSize {
         let pixelSize = imagePixelSize(photo)
-        guard pixelSize.width > 0, pixelSize.height > 0, displayScale > 0 else { return .zero }
+        guard pixelSize.width > 0, pixelSize.height > 0,
+              canvasSize.width > 0, canvasSize.height > 0,
+              displayScale > 0 else { return .zero }
 
         let nativeSize = CGSize(
             width: pixelSize.width / displayScale,
@@ -1149,9 +1153,11 @@ struct ImageCanvas: View {
             canvasSize.height / orientedSize.height
         )
         let openingScale = min(1, fitScale)
+        let widthPixels = max(1, (nativeSize.width * openingScale * displayScale).rounded())
+        let heightPixels = max(1, (nativeSize.height * openingScale * displayScale).rounded())
         return CGSize(
-            width: nativeSize.width * openingScale,
-            height: nativeSize.height * openingScale
+            width: widthPixels / displayScale,
+            height: heightPixels / displayScale
         )
     }
 

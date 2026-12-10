@@ -100,6 +100,7 @@ struct HDRDisplayTests {
         #expect(hdrPreview.image.bitsPerComponent == 16)
         #expect(hdrPreview.image.bitmapInfo.contains(.floatComponents))
         #expect(PhotoLoader.isHDRImage(hdrPreview.image))
+        #expect(hdrPreview.image.colorSpace.map(CGColorSpaceUsesITUR_2100TF) == true)
         #expect(hdrPreview.image.width == 160)
         #expect(hdrPreview.image.height == 100)
         if #available(macOS 26.0, *) {
@@ -186,6 +187,7 @@ struct HDRDisplayTests {
         #expect(materialized.bitsPerComponent == 16)
         #expect(materialized.bitmapInfo.contains(.floatComponents))
         #expect(PhotoLoader.isHDRImage(materialized))
+        #expect(materialized.colorSpace.map(CGColorSpaceUsesITUR_2100TF) == true)
         if #available(macOS 15.0, *) {
             #expect(materialized.contentHeadroom > 5.0)
         }
@@ -282,6 +284,114 @@ struct HDRDisplayTests {
 
         let sdrThumb = try #require(await waterfall.thumbnail(for: ViewerItem(url: url), maxPixelSize: 160))
         #expect(!PhotoLoader.isHDRImage(sdrThumb))
+    }
+
+    @Test func deepColor16BitSDRPreserves16BitInDetailWhileKeepingFast8BitPreview() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let p3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+        let width = 320
+        let height = 200
+        let bitmapInfo = CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 16,
+            bytesPerRow: 0,
+            space: p3,
+            bitmapInfo: bitmapInfo
+        ))
+        // Smooth P3 gradient with fine 16-bit transitions.
+        for x in 0..<width {
+            let t = CGFloat(x) / CGFloat(width - 1)
+            ctx.setFillColor(CGColor(colorSpace: p3, components: [0.1 + 0.8 * t, 0.25, 0.85 - 0.6 * t, 1.0])!)
+            ctx.fill(CGRect(x: x, y: 0, width: 1, height: height))
+        }
+        let sourceImage = try #require(ctx.makeImage())
+        let dest = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, sourceImage, nil)
+        #expect(CGImageDestinationFinalize(dest))
+
+        let preview = try #require(PhotoLoader.decodePreviewSync(url, maxPixelSize: 2048, preferHDR: true))
+        #expect(preview.image.bitsPerComponent == 8)
+        #expect(!PhotoLoader.isHDRImage(preview.image))
+        #expect(preview.needsDeepColorUpgrade)
+
+        // CachedPhotoPreview must not satisfy detail requests when a deep-color upgrade is available.
+        let cache = ImageCache(monitorMemoryPressure: false)
+        let cachedPreview = try #require(await cache.loadPreview(for: url, priority: .high))
+        #expect(cachedPreview.needsDeepColorUpgrade)
+        #expect(!cachedPreview.satisfies(maxPixelSize: 320))
+
+        // Detail decode preserves 16-bit unsigned integer SDR without triggering HDR.
+        let detail = try #require(await cache.loadDetailPhoto(for: url, maxPixelSize: 240))
+        let detailCG = try #require(detail.photo.cgImage)
+        #expect(detailCG.width == 240)
+        #expect(detailCG.height == 150)
+        #expect(detailCG.bitsPerComponent == 16)
+        #expect(!detailCG.bitmapInfo.contains(.floatComponents))
+        #expect(!PhotoLoader.isHDRImage(detailCG))
+        #expect(detailCG.colorSpace?.name == CGColorSpace.displayP3)
+    }
+
+    @Test func detailDecodePreservesSharpnessWithoutSubsamplingDegradation() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).jpg")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let width = 1024
+        let height = 512
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: srgb,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        // High-frequency 2px vertical stripe pattern to verify detail avoids coarse subsampling.
+        for x in stride(from: 0, to: width, by: 2) {
+            let v: CGFloat = (x / 2).isMultiple(of: 2) ? 0.95 : 0.05
+            ctx.setFillColor(red: v, green: v, blue: v, alpha: 1.0)
+            ctx.fill(CGRect(x: x, y: 0, width: 2, height: height))
+        }
+        let img = try #require(ctx.makeImage())
+        let dest = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, img, [kCGImageDestinationLossyCompressionQuality: 0.98] as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+
+        // 1024 >= 512 * 2: preview uses SubsampleFactor=2, whereas detail decodes full-res + Lanczos.
+        let detailFrame = try #require(PhotoLoader.decodeDetailSync(url, maxPixelSize: 512, preferHDR: false))
+        guard case .cgImage(let detailCG, _, _, _, _) = detailFrame else {
+            Issue.record("Expected CGImage detail")
+            return
+        }
+        #expect(detailCG.width == 512)
+        #expect(detailCG.height == 256)
+
+        // Verify the 2px stripes survive as alternating crisp 1px light/dark columns.
+        var row = [UInt8](repeating: 0, count: 512 * 4)
+        let readCtx = try #require(CGContext(
+            data: &row,
+            width: 512,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 512 * 4,
+            space: srgb,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        readCtx.draw(detailCG, in: CGRect(x: 0, y: 0, width: 512, height: 1))
+        var minLuma = 255
+        var maxLuma = 0
+        for x in 100..<400 {
+            let v = Int(row[x * 4])
+            minLuma = min(minLuma, v)
+            maxLuma = max(maxLuma, v)
+        }
+        #expect(maxLuma - minLuma > 150)
     }
 
     // MARK: - Helpers

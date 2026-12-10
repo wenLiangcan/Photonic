@@ -21,6 +21,7 @@ struct WaterfallView: View {
             let pixels = WaterfallImageLoader.thumbnailPixelSize(Int(ceil(layout.itemWidth * displayScale)))
             WaterfallCanvas(layout: layout, viewer: viewer, selectionIndex: viewer.currentIndex,
                             pixelSize: pixels,
+                            displayScale: displayScale,
                             loadingEnabled: !isSizeAdjustmentActive && !isResizing, activity: scrollActivity,
                             hdrEnabled: hdrSettings.isEffectivelyEnabled,
                             hdrRevision: hdrSettings.revision)

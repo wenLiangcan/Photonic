@@ -622,28 +622,37 @@ struct HorizontalSwipeTrackerTests {
     }
 
     @Test @MainActor func targetPixelSizeMatchesRetinaDisplaysAndZoomDemand() {
-        // Small window (<= 2048 physical px) stays at lightweight preview tier.
+        // Fit-to-window targets exact physical backing pixels (no 256px overshoot
+        // or 2048px floor) so detail bitmaps render 1:1 without double-resampling.
         #expect(ImageCache.targetPixelSize(
             renderedPointSize: CGSize(width: 900, height: 600),
             displayScale: 2.0,
             zoom: 1.0
-        ) == ImageCache.previewMaxPixelSize)
+        ) == 1800)
 
-        // 16" MacBook Pro fullscreen (~3351px physical) requests >= 3351px (3584 bucket).
+        // 16" MacBook Pro fullscreen (3351px physical) requests exact 3351px.
         let mbp16 = ImageCache.targetPixelSize(
             renderedPointSize: CGSize(width: 1675.5, height: 1117),
             displayScale: 2.0,
             zoom: 1.0
         )
-        #expect(mbp16 == 3584)
+        #expect(mbp16 == 3351)
 
-        // 5K Studio Display fullscreen (4320px physical) requests >= 4320px (4352 bucket).
+        // 5K Studio Display fullscreen (4320px physical) requests exact 4320px.
         let display5K = ImageCache.targetPixelSize(
             renderedPointSize: CGSize(width: 2160, height: 1440),
             displayScale: 2.0,
             zoom: 1.0
         )
-        #expect(display5K == 4352)
+        #expect(display5K == 4320)
+
+        // 6K HiDPI scaled display (e.g. 3008x1572 @2x -> 4716x3144) requests exact 4716px.
+        let display6K = ImageCache.targetPixelSize(
+            renderedPointSize: CGSize(width: 2358, height: 1572),
+            displayScale: 2.0,
+            zoom: 1.0
+        )
+        #expect(display6K == 4716)
 
         // Light zoom covers full 33MP (7008px) immediately without over-decoding 12K.
         #expect(ImageCache.targetPixelSize(

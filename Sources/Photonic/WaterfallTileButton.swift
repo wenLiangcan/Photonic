@@ -52,6 +52,8 @@ final class WaterfallTileButton: NSButton {
         face.masksToBounds = true
         face.backgroundColor = NSColor.black.withAlphaComponent(0.18).cgColor
         face.contentsGravity = .resizeAspectFill
+        face.minificationFilter = .trilinear
+        face.magnificationFilter = .linear
         face.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
                         "borderColor": NSNull(), "borderWidth": NSNull(), "transform": NSNull()]
         layer?.addSublayer(face)
@@ -108,9 +110,30 @@ final class WaterfallTileButton: NSButton {
         super.hitTest(point) == nil ? nil : self
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        synchronizeContentsScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        synchronizeContentsScale()
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
+    }
+
+    private func synchronizeContentsScale() {
+        let scale = max(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0, 1.0)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.contentsScale = scale
+        face.contentsScale = scale
+        placeholder.contentsScale = scale
+        gradient.contentsScale = scale
+        CATransaction.commit()
     }
 
     private func updateAppearance() {

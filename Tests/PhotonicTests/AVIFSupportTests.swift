@@ -130,6 +130,15 @@ struct AVIFSupportTests {
             #expect(image.width == 160)
             #expect(image.height == 100)
             #expect(isFullResolution)
+            #expect(!PhotoLoader.isHDRImage(image))
+            #expect(!image.bitmapInfo.contains(.floatComponents))
+            if name == "sdr10.avif" {
+                #expect(fullPreview.needsDeepColorUpgrade)
+                #expect(image.bitsPerComponent == 16)
+            } else {
+                #expect(!fullPreview.needsDeepColorUpgrade)
+                #expect(image.bitsPerComponent == 8)
+            }
 
             if av1PixelDecodeAvailable(for: url) {
                 let top = sampleSRGB(image, x: 80, y: 15)
