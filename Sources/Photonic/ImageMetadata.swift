@@ -34,22 +34,45 @@ actor ImageMetadataLoader {
     }
 
     private final class MetadataCache: @unchecked Sendable {
-        private let storage = NSCache<NSString, CacheEntry>()
+        private let storage: NSCache<NSString, CacheEntry> = {
+            let cache = NSCache<NSString, CacheEntry>()
+            cache.countLimit = 512
+            return cache
+        }()
+        private let lock = NSLock()
+        private var generation: UInt64 = 0
+
+        /// Bumped by `removeAll` so reads that began before a clear (for
+        /// example when the last image closes) cannot repopulate the cache.
+        var currentGeneration: UInt64 {
+            lock.withLock { generation }
+        }
 
         func metadata(for key: NSString) -> PhotoMetadata? {
             storage.object(forKey: key)?.metadata
         }
 
-        func insert(_ metadata: PhotoMetadata, for key: NSString) {
-            storage.setObject(CacheEntry(metadata), forKey: key)
+        func insert(_ metadata: PhotoMetadata, for key: NSString, ifGeneration expected: UInt64) {
+            lock.withLock {
+                guard generation == expected else { return }
+                storage.setObject(CacheEntry(metadata), forKey: key)
+            }
         }
 
         func removeAll() {
-            storage.removeAllObjects()
+            lock.withLock {
+                generation &+= 1
+                storage.removeAllObjects()
+            }
         }
     }
 
     nonisolated private let cache = MetadataCache()
+    private let reader: @Sendable (URL) -> PhotoMetadata
+
+    init(reader: @escaping @Sendable (URL) -> PhotoMetadata = ImageMetadataLoader.readMetadata) {
+        self.reader = reader
+    }
 
     nonisolated func clear() {
         cache.removeAll()
@@ -60,11 +83,14 @@ actor ImageMetadataLoader {
     }
 
     func metadata(for url: URL) -> PhotoMetadata {
+        guard !Task.isCancelled else { return PhotoMetadata(rows: [], location: nil) }
         let key = cacheKey(for: url)
         if let cached = cache.metadata(for: key) { return cached }
 
-        let metadata = Self.readMetadata(from: url)
-        cache.insert(metadata, for: key)
+        let generation = cache.currentGeneration
+        let metadata = reader(url)
+        guard !Task.isCancelled else { return metadata }
+        cache.insert(metadata, for: key, ifGeneration: generation)
         return metadata
     }
 

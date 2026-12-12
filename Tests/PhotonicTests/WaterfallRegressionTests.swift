@@ -1,4 +1,6 @@
+import AppKit
 import CoreGraphics
+import QuartzCore
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -204,5 +206,180 @@ struct WaterfallRegressionTests {
         let fresh = await loader.thumbnail(for: first, maxPixelSize: 128)
         #expect(fresh != nil)
         #expect(start.duration(to: clock.now) < .seconds(1), "Canceled requests left a delivery backlog")
+    }
+
+    @Test func layoutFastHitTestingAndLookupResolveTilesAndGapsAccurately() throws {
+        let items = (0..<600).map { ViewerItem(url: URL(fileURLWithPath: "/virtual/hit-\($0).jpg")) }
+        let ratios = Dictionary(uniqueKeysWithValues: items.enumerated().map { index, item in
+            (item.id, CGFloat([0.66, 1.33, 1.5, 0.8, 1.78][index % 5]))
+        })
+        let layout = WaterfallLayoutResult(
+            items: items,
+            availableWidth: 1200,
+            preferredWidth: 210,
+            aspectRatios: ratios,
+            spacing: 12
+        )
+
+        for sampleIndex in stride(from: 0, to: items.count, by: 17) {
+            let tile = layout.tiles[sampleIndex]
+            #expect(layout.tile(forID: tile.id)?.id == tile.id)
+            let centerHit = layout.tile(at: CGPoint(x: tile.frame.midX, y: tile.frame.midY))
+            #expect(centerHit?.id == tile.id)
+            // 6pt below maxY lies inside the 12pt vertical spacing gap before the next row.
+            let verticalGap = layout.tile(at: CGPoint(x: tile.frame.midX, y: tile.frame.maxY + 6))
+            #expect(verticalGap == nil)
+        }
+        #expect(layout.tile(at: CGPoint(x: -10, y: 20)) == nil)
+
+        if let firstColumnSecond = layout.columns.first.flatMap({ $0.count > 1 ? $0[1].item : nil }) {
+            #expect(layout.destination(from: layout.columns[0][0].item, moving: .down) == firstColumnSecond)
+            #expect(layout.destination(from: firstColumnSecond, moving: .up) == layout.columns[0][0].item)
+        }
+    }
+
+    @Test func synchronousThumbnailAndAspectRatioFastPathsAvoidBlankFlashesAndSurviveViewToggles() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let urls = try (0..<4).map { index -> URL in
+            let url = directory.appendingPathComponent("img-\(index).jpg")
+            let width = index.isMultiple(of: 2) ? 300 : 180
+            let height = 200
+            let ctx = try #require(CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ))
+            let image = try #require(ctx.makeImage())
+            let dest = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(dest, image, nil)
+            #expect(CGImageDestinationFinalize(dest))
+            return url
+        }
+
+        let loader = WaterfallImageLoader(preferHDR: { false })
+        let items = urls.map { ViewerItem(url: $0) }
+        #expect(!loader.cachedAspectRatios(for: items).isComplete)
+        #expect(loader.cachedThumbnail(for: items[0], maxPixelSize: 256) == nil)
+
+        let decoded = try #require(await loader.thumbnail(for: items[0], maxPixelSize: 256, highPriority: true))
+        #expect(loader.cachedThumbnail(for: items[0], maxPixelSize: 256) === decoded)
+
+        let resolvedRatios = await loader.aspectRatios(for: items)
+        #expect(resolvedRatios.count == items.count)
+        let cachedBeforeRelease = loader.cachedAspectRatios(for: items)
+        #expect(cachedBeforeRelease.isComplete)
+        #expect(abs((cachedBeforeRelease.ratios[items[0].id] ?? 0) - 1.5) < 0.01)
+        #expect(abs((cachedBeforeRelease.ratios[items[1].id] ?? 0) - 0.9) < 0.01)
+
+        // Switching to Single view releases thumbnail bitmaps while preserving aspect ratios.
+        await loader.releaseThumbnails()
+        #expect(loader.memoryUsageBytes == 0)
+        #expect(loader.cachedThumbnail(for: items[0], maxPixelSize: 256) == nil)
+        #expect(loader.cachedAspectRatios(for: items).isComplete)
+
+        // Closing the viewer clears aspect ratios as well.
+        await loader.clearMemory()
+        #expect(!loader.cachedAspectRatios(for: items).isComplete)
+        #expect(await loader.aspectRatioCacheCount == 0)
+    }
+
+    @Test func pureLayerTileGridVirtualizesLayersReusesPoolAndSustains60HzFrameBudget() throws {
+        let items = (0..<1200).map { ViewerItem(url: URL(fileURLWithPath: "/virtual/perf-\($0).jpg")) }
+        let ratios = Dictionary(uniqueKeysWithValues: items.enumerated().map { index, item in
+            (item.id, CGFloat([1.5, 0.67, 1.33, 1.0, 0.75, 1.78][index % 6]))
+        })
+        let layout = WaterfallLayoutResult(
+            items: items,
+            availableWidth: 1400,
+            preferredWidth: 220,
+            aspectRatios: ratios,
+            spacing: 12
+        )
+        let store = ViewerStore(
+            imageCache: ImageCache(monitorMemoryPressure: false),
+            waterfallLoader: WaterfallImageLoader(preferHDR: { false })
+        )
+        let activity = WaterfallScrollActivity()
+        let rootLayer = CALayer()
+        rootLayer.isGeometryFlipped = true
+        let grid = WaterfallTileGrid(containerLayer: rootLayer)
+        defer { grid.tearDown() }
+
+        let canvas = WaterfallCanvas(
+            layout: layout,
+            viewer: store,
+            selectionIndex: 0,
+            pixelSize: 512,
+            displayScale: 2.0,
+            loadingEnabled: false,
+            activity: activity,
+            hdrEnabled: false,
+            hdrRevision: 0
+        )
+        let key = WaterfallTileGrid.ConfigKey(
+            layoutID: layout.id,
+            pixelSize: 512,
+            displayScale: 2.0,
+            loadingEnabled: false,
+            hdrEnabled: false,
+            hdrRevision: 0
+        )
+        let viewportHeight: CGFloat = 900
+        #expect(grid.refresh(
+            canvas: canvas,
+            clipMinY: 0,
+            viewportHeight: viewportHeight,
+            scrolling: false,
+            force: true,
+            configChanged: true,
+            nextKey: key
+        ))
+        #expect(grid.activeTileCount > 0 && grid.activeTileCount < 120)
+
+        // Hover attaches only while stationary and clears immediately when scrolling begins.
+        let firstTile = try #require(layout.tiles.first)
+        let hoverResult = grid.updateHover(
+            atLayoutPoint: CGPoint(x: firstTile.frame.midX, y: firstTile.frame.midY),
+            in: layout,
+            scrolling: false
+        )
+        #expect(hoverResult.changed)
+        #expect(hoverResult.toolTip == firstTile.item.fileName)
+        #expect(grid.hoveredTileID == firstTile.id)
+
+        let clearedOnScroll = grid.updateHover(
+            atLayoutPoint: CGPoint(x: firstTile.frame.midX, y: firstTile.frame.midY),
+            in: layout,
+            scrolling: true
+        )
+        #expect(clearedOnScroll.changed)
+        #expect(grid.hoveredTileID == nil)
+
+        // Simulate 240 continuous 60Hz scroll steps across the full 1200-item height.
+        let maxScrollY = max(0, layout.contentSize.height - viewportHeight)
+        let step = max(12, maxScrollY / 240)
+        let start = ContinuousClock.now
+        var y: CGFloat = 0
+        for _ in 0..<240 {
+            y = min(maxScrollY, y + step)
+            _ = grid.refresh(
+                canvas: canvas,
+                clipMinY: y,
+                viewportHeight: viewportHeight,
+                scrolling: true,
+                force: false,
+                configChanged: false,
+                nextKey: key
+            )
+        }
+        let elapsed = start.duration(to: .now)
+        // 240 frames at 60Hz is a 4.0s budget; incremental pure-layer diffing + pooling
+        // across all 240 steps must finish in < 200ms total (< 0.8ms/frame average).
+        #expect(elapsed < .milliseconds(200), "240 scroll frames took \(elapsed)")
+        #expect((rootLayer.sublayers?.count ?? 0) <= grid.activeTileCount + 24)
+        #expect(NSApp == nil)
     }
 }

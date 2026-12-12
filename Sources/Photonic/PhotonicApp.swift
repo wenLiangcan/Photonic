@@ -24,6 +24,9 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
     private var lastPhaseLessHorizontalNavigationTime = -Double.infinity
     private var horizontalSwipeTracker = HorizontalSwipeTracker()
     private weak var horizontalScrollWindow: ViewerOverlayWindow?
+    private weak var lastPointerActivityWindow: ViewerOverlayWindow?
+    private var lastPointerActivityPostUptime: TimeInterval = -.infinity
+    private var isPointerActivityDispatchPending = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -244,13 +247,36 @@ final class PhotonicAppDelegate: NSObject, NSApplicationDelegate {
                 self.horizontalScrollWindow = window
             }
 
+            let isHighRatePointerEvent = event.type == .scrollWheel || event.type == .mouseMoved
             return ViewerInputRouter.route(event, interactionBegan: {
+                self.lastPointerActivityWindow = window
+                self.lastPointerActivityPostUptime = ProcessInfo.processInfo.systemUptime
                 NotificationCenter.default.post(
                     name: .photonicPointerInteractionBegan,
                     object: window
                 )
-            }, pointerActivity: {
+            }, pointerActivity: { [weak self, weak window] in
+                guard let self, let window else { return }
+                self.lastPointerActivityWindow = window
+                self.lastPointerActivityPostUptime = ProcessInfo.processInfo.systemUptime
                 NotificationCenter.default.post(name: .photonicPointerActivity, object: window)
+            }, deferActivity: { [weak self, weak window] action in
+                guard let self, let window else { return }
+                if isHighRatePointerEvent {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if self.isPointerActivityDispatchPending
+                        || (self.lastPointerActivityWindow === window
+                            && now - self.lastPointerActivityPostUptime < 0.08) {
+                        return
+                    }
+                    self.isPointerActivityDispatchPending = true
+                    DispatchQueue.main.async { [weak self] in
+                        self?.isPointerActivityDispatchPending = false
+                        action()
+                    }
+                } else {
+                    DispatchQueue.main.async { action() }
+                }
             }, leftMouseDown: { event in
                 let contentHeight = window.contentView?.bounds.height ?? window.frame.height
                 let isInHeader = event.locationInWindow.y >= contentHeight - 48

@@ -279,7 +279,7 @@ struct HDRDisplayTests {
         let sdrPreview = try #require(await cache.loadPreview(for: url, priority: .high))
         #expect(sdrPreview.photo.cgImage.map(PhotoLoader.isHDRImage) == false)
 
-        let sdrComparison = try #require(cache.comparisonPhoto(for: url))
+        let sdrComparison = try #require(await cache.loadDetailPhoto(for: url))
         #expect(sdrComparison.photo.cgImage.map(PhotoLoader.isHDRImage) == false)
 
         let sdrThumb = try #require(await waterfall.thumbnail(for: ViewerItem(url: url), maxPixelSize: 160))

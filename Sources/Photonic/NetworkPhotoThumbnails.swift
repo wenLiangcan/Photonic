@@ -45,7 +45,7 @@ actor NetworkPreviewReader {
                 kCGImageSourceThumbnailMaxPixelSize: size
             ]
             guard let raw = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-                  let image = PhotoLoader.materializeMappedBitmap(raw),
+                  let image = PhotoLoader.materializeMappedBitmap(raw, isCancelled: { Task.isCancelled }),
                   let ratio = WaterfallImageLoader.aspectRatio(of: source),
                   abs(CGFloat(image.width) - CGFloat(image.height) * ratio) <= max(2, ratio) else { return nil }
             let isFinal = max(image.width, image.height) >= size

@@ -445,16 +445,11 @@ struct PhotoViewer: View {
         side: ComparisonSide,
         rotationDegrees: Double
     ) -> some View {
-        let comparisonDetail = ImageCache.shared.comparisonPhoto(for: item.url)
-        return ImageCanvas(
+        ComparisonPane(
             item: item,
-            photo: comparisonDetail?.photo,
-            nativePixelSize: comparisonDetail?.nativePixelSize,
-            isOpaque: comparisonDetail?.isOpaque ?? false,
-            allowedDynamicRange: hdrSettings.isEffectivelyEnabled ? .high : .standard,
             rotationDegrees: rotationDegrees,
             zoomCommand: viewer.zoomCommand,
-            onSingleClick: {
+            onSelect: {
                 viewer.presentOpenPanel(selectingComparison: true, comparisonSide: side)
             }
         )
@@ -463,6 +458,151 @@ struct PhotoViewer: View {
                 viewer.presentOpenPanel(selectingComparison: true, comparisonSide: side)
             }
         }
+    }
+}
+
+/// One side of comparison mode. Decodes off the main thread through
+/// `ImageCache`'s queues and keeps its bitmaps in view state, so SwiftUI body
+/// re-evaluation never re-decodes. It shows the slide preview first, then a
+/// detail bitmap sized to the pane's physical pixels (or zoom tier) rather
+/// than full native resolution, keeping two large images within budget.
+private struct ComparisonPane: View {
+    private struct LoadKey: Equatable {
+        let url: URL
+        let hdrRevision: UInt64
+        let requiredPixelSize: Int?
+    }
+
+    let item: ViewerItem
+    let rotationDegrees: Double
+    let zoomCommand: ZoomCommand?
+    let onSelect: () -> Void
+
+    @ObservedObject private var hdrSettings = HDRDisplaySettings.shared
+    @State private var preview: CachedPhotoPreview?
+    @State private var detail: CachedDetailPhoto?
+    @State private var loadedURL: URL?
+    @State private var loadedRevision: UInt64?
+    @State private var requiredPixelSize: Int?
+    @State private var failed = false
+
+    private var displayed: (photo: DecodedPhoto, nativePixelSize: CGSize, isOpaque: Bool)? {
+        guard loadedURL == item.url else {
+            // Swapping sides or picking a new image: show any cached preview
+            // immediately instead of a spinner while the task catches up.
+            return ImageCache.shared.cachedPreview(for: item.url).map {
+                ($0.photo, $0.nativePixelSize, $0.isOpaque)
+            }
+        }
+        if let detail { return (detail.photo, detail.nativePixelSize, detail.isOpaque) }
+        if let preview { return (preview.photo, preview.nativePixelSize, preview.isOpaque) }
+        return nil
+    }
+
+    var body: some View {
+        ZStack {
+            if let displayed {
+                ImageCanvas(
+                    item: item,
+                    photo: displayed.photo,
+                    nativePixelSize: displayed.nativePixelSize,
+                    isOpaque: displayed.isOpaque,
+                    allowedDynamicRange: hdrSettings.isEffectivelyEnabled ? .high : .standard,
+                    rotationDegrees: rotationDegrees,
+                    zoomCommand: zoomCommand,
+                    onSingleClick: onSelect,
+                    onRequiredPixelSizeChange: { nextPixels in
+                        if nextPixels != requiredPixelSize {
+                            requiredPixelSize = nextPixels
+                        }
+                    }
+                )
+                .id(item.id)
+            } else if failed {
+                ContentUnavailableView("Unable to display image", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: LoadKey(
+            url: item.url,
+            hdrRevision: hdrSettings.revision,
+            requiredPixelSize: requiredPixelSize
+        )) {
+            await load()
+        }
+    }
+
+    private func load() async {
+        let cache = ImageCache.shared
+        let url = item.url
+        let revision = hdrSettings.revision
+        if loadedURL != url {
+            preview = nil
+            detail = nil
+            failed = false
+            loadedURL = url
+            loadedRevision = nil
+            requiredPixelSize = nil
+        }
+
+        // First pixels: the lightweight slide preview (or, for formats without
+        // one, a detail decode). Keeps the previous HDR/SDR bitmap visible until
+        // the replacement arrives.
+        if loadedRevision != revision {
+            let loadedPreview: CachedPhotoPreview?
+            if let cached = cache.cachedPreview(for: url) {
+                loadedPreview = cached
+            } else {
+                loadedPreview = await cache.loadPreview(for: url, priority: .high)
+            }
+            guard !Task.isCancelled else { return }
+            if let loadedPreview {
+                preview = loadedPreview
+                detail = nil
+                loadedRevision = revision
+                failed = false
+            } else {
+                let fallback = await cache.loadDetailPhoto(
+                    for: url,
+                    maxPixelSize: requiredPixelSize ?? ImageCache.previewMaxPixelSize
+                )
+                guard !Task.isCancelled else { return }
+                if let fallback {
+                    preview = nil
+                    detail = fallback
+                    loadedRevision = revision
+                    failed = false
+                } else if displayed == nil {
+                    failed = true
+                }
+                return
+            }
+        }
+
+        // Wait for ImageCanvas to report the pane's physical pixel demand.
+        guard let target = requiredPixelSize else { return }
+        if let detail, detail.satisfies(maxPixelSize: target), !detail.isOversized(for: target) {
+            return
+        }
+        if let preview, preview.satisfies(maxPixelSize: target) {
+            detail = nil
+            return
+        }
+        if let cachedDetail = cache.cachedDetailPhoto(for: url, minPixelSize: target),
+           !cachedDetail.isOversized(for: target) {
+            detail = cachedDetail
+            return
+        }
+        // Coalesce rapid zoom/resize steps before decoding a sharper bitmap.
+        try? await Task.sleep(for: .milliseconds(150))
+        guard !Task.isCancelled else { return }
+        let loaded = await cache.loadDetailPhoto(for: url, maxPixelSize: target, preferCompact: true)
+        guard !Task.isCancelled, let loaded else { return }
+        detail = loaded
     }
 }
 

@@ -340,6 +340,7 @@ final class ViewerStore: ObservableObject {
 
         let cache = imageCache
         let loader = waterfallLoader
+        let metadata = metadataLoader
         Self.memoryReclaimTask?.cancel()
         Self.memoryReclaimTask = Task { @MainActor [weak self] in
             await loader.clearMemory()
@@ -363,6 +364,7 @@ final class ViewerStore: ObservableObject {
             guard !peerReopened else { return }
             cache.clear()
             loader.clearThumbnailCache()
+            metadata.clear()
             Self.relieveMallocZones()
 
             // ImageIO / MediaToolbox (AVIF, HEIC) retains decoded IOSurface pools
@@ -469,10 +471,32 @@ final class ViewerStore: ObservableObject {
         if mode == .waterfall {
             stopSlideshow()
             isComparing = false
-            ImageCache.shared.trimFullResolution()
+            // Another window may still be showing (and loading) a single photo
+            // from the same cache; only trim detail bitmaps when none is.
+            Self.activeStores = Self.activeStores.filter { $0.value.store != nil }
+            let peerShowsSinglePhoto = Self.activeStores.values.contains {
+                guard let store = $0.store, store !== self else { return false }
+                return store.imageCache === imageCache
+                    && store.viewMode == .single
+                    && store.currentItem != nil
+            }
+            if !peerShowsSinglePhoto {
+                imageCache.trimFullResolution()
+            }
         } else {
             resetViewState()
-            Task { await WaterfallImageLoader.shared.clearMemory() }
+            Self.activeStores = Self.activeStores.filter { $0.value.store != nil }
+            let peerShowsWaterfall = Self.activeStores.values.contains {
+                guard let store = $0.store, store !== self else { return false }
+                return store.waterfallLoader === waterfallLoader
+                    && store.viewMode == .waterfall
+                    && store.currentItem != nil
+            }
+            if !peerShowsWaterfall {
+                waterfallLoader.clearThumbnailCache()
+                let loader = waterfallLoader
+                Task { await loader.releaseThumbnails() }
+            }
         }
     }
 

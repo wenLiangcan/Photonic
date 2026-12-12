@@ -362,7 +362,8 @@ private struct CarouselPhoto: View {
                 showLoadingIndicator = false
                 return
             }
-            if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url) {
+            if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url),
+               selected || cachedDetail.decodedMaxPixelSize <= ImageCache.previewMaxPixelSize {
                 detail = cachedDetail
                 detailHDRRevision = revision
                 failed = false
@@ -384,7 +385,7 @@ private struct CarouselPhoto: View {
         }
         .task(id: DetailTaskKey(
             selected: selected,
-            requiredPixelSize: requiredPixelSize,
+            requiredPixelSize: selected ? requiredPixelSize : nil,
             hdrRevision: hdrSettings.revision
         )) {
             let revision = hdrSettings.revision
@@ -412,9 +413,10 @@ private struct CarouselPhoto: View {
                         detail = cachedDetail
                         detailHDRRevision = revision
                         failed = false
-                        return
-                    }
-                    if let loadedPreview = await ImageCache.shared.loadPreview(for: item.url, priority: .high) {
+                        if requiredPixelSize == nil || !cachedDetail.isOversized(for: initialMinPixels) {
+                            return
+                        }
+                    } else if let loadedPreview = await ImageCache.shared.loadPreview(for: item.url, priority: .high) {
                         guard !Task.isCancelled else { return }
                         preview = loadedPreview
                         previewHDRRevision = revision
@@ -446,6 +448,21 @@ private struct CarouselPhoto: View {
                     detail = activeDetail
                     detailHDRRevision = revision
                     failed = false
+                    guard activeDetail.isOversized(for: targetPixels) else { return }
+                    // Zoomed back out: the zoom-tier bitmap is several times larger
+                    // than the window needs. Keep showing it briefly so quick
+                    // zoom toggles stay instant, then swap in a display-sized
+                    // decode that replaces it in the cache so it can be freed.
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { return }
+                    let compact = await ImageCache.shared.loadDetailPhoto(
+                        for: item.url,
+                        maxPixelSize: targetPixels,
+                        preferCompact: true
+                    )
+                    guard !Task.isCancelled, let compact else { return }
+                    detail = compact
+                    detailHDRRevision = revision
                     return
                 }
                 if let activePreview = currentPreview, activePreview.satisfies(maxPixelSize: targetPixels) {
@@ -457,7 +474,7 @@ private struct CarouselPhoto: View {
                     return
                 }
 
-                let isZoomDemand = targetPixels >= 7168
+                let isZoomDemand = targetPixels >= ImageCache.zoomDetailPixelSize
                 if currentPreview != nil && isSliding && !isZoomDemand {
                     // Wait for the 120Hz slide animation to settle before uploading
                     // the display-resolution bitmap.
@@ -465,14 +482,19 @@ private struct CarouselPhoto: View {
                     guard !Task.isCancelled else { return }
                 }
 
-                if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: targetPixels) {
+                if let cachedDetail = ImageCache.shared.cachedDetailPhoto(for: item.url, minPixelSize: targetPixels),
+                   !cachedDetail.isOversized(for: targetPixels) {
                     detail = cachedDetail
                     detailHDRRevision = revision
                     failed = false
                     return
                 }
 
-                let loaded = await ImageCache.shared.loadDetailPhoto(for: item.url, maxPixelSize: targetPixels)
+                let loaded = await ImageCache.shared.loadDetailPhoto(
+                    for: item.url,
+                    maxPixelSize: targetPixels,
+                    preferCompact: !isZoomDemand
+                )
                 guard !Task.isCancelled else { return }
                 if let loaded {
                     detail = loaded
@@ -487,12 +509,27 @@ private struct CarouselPhoto: View {
                 // then release heavy detail bitmaps and reset zoom/rotation cleanly.
                 try? await Task.sleep(for: .milliseconds(380))
                 guard !Task.isCancelled else { return }
+                lastRotation = 0
+                offscreenResetCommand = ZoomCommand(action: .reset)
+                // Neighbors only need a slide preview. If none is available (for
+                // example after the preview cache was trimmed), fetch one so a
+                // large still-image detail bitmap is not kept alive offscreen.
+                // Animated AppKit images keep their detail to preserve playback.
+                if currentPreview == nil,
+                   let heldDetail = detail,
+                   heldDetail.photo.cgImage != nil,
+                   heldDetail.decodedMaxPixelSize > ImageCache.previewMaxPixelSize {
+                    if let loadedPreview = await ImageCache.shared.loadPreview(for: item.url, priority: .low) {
+                        guard !Task.isCancelled else { return }
+                        preview = loadedPreview
+                        previewHDRRevision = revision
+                    }
+                    guard !Task.isCancelled else { return }
+                }
                 if currentPreview != nil {
                     detail = nil
                     detailHDRRevision = nil
                 }
-                lastRotation = 0
-                offscreenResetCommand = ZoomCommand(action: .reset)
             }
         }
     }

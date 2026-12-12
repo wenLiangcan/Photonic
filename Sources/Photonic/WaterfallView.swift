@@ -8,6 +8,8 @@ struct WaterfallView: View {
     @ObservedObject private var hdrSettings = HDRDisplaySettings.shared
     @Environment(\.displayScale) private var displayScale
     @State private var aspectRatios: [String: CGFloat] = [:]
+    @State private var aspectRatiosRevision: UInt64 = 0
+    @State private var layoutCache = WaterfallLayoutCache()
     @State private var scrollActivity = WaterfallScrollActivity()
     @State private var isResizing = false
     @State private var resizeTask: Task<Void, Never>?
@@ -15,9 +17,14 @@ struct WaterfallView: View {
     var body: some View {
         GeometryReader { geometry in
             let width = max(1, geometry.size.width - 2 * WaterfallScrollView.padding)
-            let layout = WaterfallLayoutResult(items: viewer.items, availableWidth: width,
-                                              preferredWidth: viewer.waterfallImageSize,
-                                              aspectRatios: aspectRatios, spacing: 12)
+            let layout = layoutCache.layout(
+                items: viewer.items,
+                availableWidth: width,
+                preferredWidth: viewer.waterfallImageSize,
+                aspectRatios: aspectRatios,
+                aspectRatiosRevision: aspectRatiosRevision,
+                spacing: 12
+            )
             let pixels = WaterfallImageLoader.thumbnailPixelSize(Int(ceil(layout.itemWidth * displayScale)))
             WaterfallCanvas(layout: layout, viewer: viewer, selectionIndex: viewer.currentIndex,
                             pixelSize: pixels,
@@ -41,14 +48,26 @@ struct WaterfallView: View {
             isResizing = false
         }
         .task(id: viewer.items) {
-            let ratios = await WaterfallImageLoader.shared.aspectRatios(for: viewer.items)
+            let items = viewer.items
+            let cached = WaterfallImageLoader.shared.cachedAspectRatios(for: items)
+            if !cached.ratios.isEmpty {
+                aspectRatios = cached.ratios
+                aspectRatiosRevision &+= 1
+            }
+            guard !cached.isComplete else { return }
+
+            let ratios = await WaterfallImageLoader.shared.aspectRatios(for: items)
             while scrollActivity.isScrolling {
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
             }
             guard !Task.isCancelled else { return }
-            aspectRatios = ratios
+            if aspectRatios != ratios {
+                aspectRatios = ratios
+                aspectRatiosRevision &+= 1
+            }
         }
     }
+
     private func deferThumbnailLoading() {
         isResizing = true
         resizeTask?.cancel()
@@ -56,6 +75,71 @@ struct WaterfallView: View {
             do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
             isResizing = false
         }
+    }
+}
+
+/// Memoizes `WaterfallLayoutResult` across non-layout SwiftUI re-renders (such as
+/// selection changes, resize-settle toggles, or chrome visibility transitions)
+/// and synchronously seeds cached aspect ratios on frame zero.
+@MainActor
+private final class WaterfallLayoutCache {
+    private struct Key: Equatable {
+        let items: [ViewerItem]
+        let availableWidth: CGFloat
+        let preferredWidth: Double
+        let aspectRatiosRevision: UInt64
+        let usedSynchronousSeed: Bool
+        let spacing: CGFloat
+    }
+
+    private var cachedKey: Key?
+    private var cachedResult: WaterfallLayoutResult?
+
+    func layout(
+        items: [ViewerItem],
+        availableWidth: CGFloat,
+        preferredWidth: Double,
+        aspectRatios: [String: CGFloat],
+        aspectRatiosRevision: UInt64,
+        spacing: CGFloat
+    ) -> WaterfallLayoutResult {
+        let needsSeed = !items.isEmpty && (aspectRatios.isEmpty || aspectRatios[items[0].id] == nil)
+        let key = Key(
+            items: items,
+            availableWidth: availableWidth,
+            preferredWidth: preferredWidth,
+            aspectRatiosRevision: aspectRatiosRevision,
+            usedSynchronousSeed: needsSeed,
+            spacing: spacing
+        )
+        if cachedKey == key, let cachedResult {
+            return cachedResult
+        }
+
+        let effectiveRatios: [String: CGFloat]
+        if needsSeed {
+            let seeded = WaterfallImageLoader.shared.cachedAspectRatios(for: items).ratios
+            if seeded.isEmpty {
+                effectiveRatios = aspectRatios
+            } else if aspectRatios.isEmpty {
+                effectiveRatios = seeded
+            } else {
+                effectiveRatios = aspectRatios.merging(seeded) { current, _ in current }
+            }
+        } else {
+            effectiveRatios = aspectRatios
+        }
+
+        let built = WaterfallLayoutResult(
+            items: items,
+            availableWidth: availableWidth,
+            preferredWidth: preferredWidth,
+            aspectRatios: effectiveRatios,
+            spacing: spacing
+        )
+        cachedKey = key
+        cachedResult = built
+        return built
     }
 }
 
@@ -95,16 +179,61 @@ struct WaterfallLayoutResult {
         var id: String { item.id }
     }
 
+    private struct Location {
+        let column: Int
+        let row: Int
+        let index: Int
+    }
+
+    let id = UUID()
     let columns: [[Tile]]
     let itemWidth: CGFloat
     let contentSize: CGSize
     let tiles: [Tile]
+    private let inset: CGFloat
+    private let spacing: CGFloat
+    private let locationsByID: [String: Location]
+
+    func tile(forID id: String) -> Tile? {
+        guard let loc = locationsByID[id], tiles.indices.contains(loc.index) else { return nil }
+        return tiles[loc.index]
+    }
+
+    /// Fast O(log R) hit-test in layout coordinates (document coordinates minus padding).
+    func tile(at point: CGPoint) -> Tile? {
+        guard !columns.isEmpty, point.y >= 0 else { return nil }
+        let stride = itemWidth + spacing
+        guard stride > 0 else { return nil }
+        let relX = point.x - inset
+        guard relX >= 0 else { return nil }
+        let columnIndex = Int(relX / stride)
+        guard columns.indices.contains(columnIndex),
+              relX - CGFloat(columnIndex) * stride <= itemWidth else {
+            return nil
+        }
+
+        let column = columns[columnIndex]
+        var low = 0
+        var high = column.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if column[mid].frame.maxY < point.y {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        guard low < column.count else { return nil }
+        let candidate = column[low]
+        return candidate.frame.contains(point) ? candidate : nil
+    }
 
     func visibleTiles(canvasMinY: CGFloat, viewportHeight: CGFloat) -> [Tile] {
         let overscan = max(256, viewportHeight / 2)
         let top = -canvasMinY - overscan
         let bottom = -canvasMinY + viewportHeight + overscan
         var visible: [Tile] = []
+        visible.reserveCapacity(min(tiles.count, columns.count * 12))
         for column in columns {
             var low = 0
             var high = column.count
@@ -129,12 +258,11 @@ struct WaterfallLayoutResult {
         moving direction: WaterfallNavigationDirection
     ) -> ViewerItem? {
         guard let currentItem,
-              let columnIndex = columns.firstIndex(where: { column in
-                  column.contains { $0.item == currentItem }
-              }),
-              let rowIndex = columns[columnIndex].firstIndex(where: { $0.item == currentItem }) else {
+              let location = locationsByID[currentItem.id] else {
             return columns.first?.first?.item
         }
+        let columnIndex = location.column
+        let rowIndex = location.row
 
         switch direction {
         case .up:
@@ -166,6 +294,8 @@ struct WaterfallLayoutResult {
         var tiles: [Tile] = []
         tiles.reserveCapacity(items.count)
         var placedColumns = Array(repeating: [Tile](), count: columnCount)
+        var locations: [String: Location] = [:]
+        locations.reserveCapacity(items.count)
         let inset = max(0, (availableWidth - CGFloat(columnCount) * requestedWidth - CGFloat(columnCount - 1) * spacing) / 2)
 
         for item in items {
@@ -179,14 +309,22 @@ struct WaterfallLayoutResult {
                 frame: CGRect(x: inset + CGFloat(column) * (requestedWidth + spacing),
                               y: columnHeights[column], width: requestedWidth, height: itemHeight)
             )
+            let row = placedColumns[column].count
+            let index = tiles.count
             tiles.append(tile)
             placedColumns[column].append(tile)
+            if locations[item.id] == nil {
+                locations[item.id] = Location(column: column, row: row, index: index)
+            }
             columnHeights[column] += itemHeight + spacing
         }
 
         self.tiles = tiles
-        columns = placedColumns
-        itemWidth = requestedWidth
-        contentSize = CGSize(width: availableWidth, height: max(0, (columnHeights.max() ?? 0) - spacing))
+        self.columns = placedColumns
+        self.itemWidth = requestedWidth
+        self.inset = inset
+        self.spacing = spacing
+        self.locationsByID = locations
+        self.contentSize = CGSize(width: availableWidth, height: max(0, (columnHeights.max() ?? 0) - spacing))
     }
 }
